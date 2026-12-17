@@ -4,11 +4,17 @@ import { InspectorPane, type LiveComponentTelemetry } from './components/Inspect
 import { SchematicCanvas } from './components/SchematicCanvas';
 import { Toolbar, type AppMode, type EditorTool, type PresetMeta } from './components/Toolbar';
 import { InstrumentDock, type InstrumentTab } from './components/instruments/InstrumentDock';
+import { RfBodeCanvas } from './components/instruments/RfBodeCanvas';
+import { DcFftCanvas } from './components/instruments/DcFftCanvas';
 import type { ErcDiagnostic } from './engine/compiler/topology';
 import { compileTopology } from './engine/compiler/topology';
 import type { CircuitDocument, ComponentInstance, Point, TuneSliderDef } from './engine/model/types';
+import type { AcResult } from './engine/solver/acRfSolver';
+import type { NoiseResult } from './engine/solver/noiseSolver';
+import type { StepMcResult } from './engine/solver/stepMcSolver';
 import { LiveSimEngine } from './engine/solver/liveEngine';
 import { runOpAnalysis } from './engine/solver/opSolver';
+import { AnalysisClient, type DcWorkerOutput, type TranWorkerOutput } from './workers/analysisClient';
 
 const STORAGE_KEY = 'circlab-sim:state:v1';
 const MAX_HISTORY = 50;
@@ -88,11 +94,22 @@ export function App() {
   const [fitSignal, setFitSignal] = useState(1);
   const [focusPoint, setFocusPoint] = useState<Point | null>(null);
   const [telemetry, setTelemetry] = useState<LiveComponentTelemetry | null>(null);
+  const [acResult, setAcResult] = useState<AcResult | null>(null);
+  const [noiseResult, setNoiseResult] = useState<NoiseResult | null>(null);
+  const [tranResult, setTranResult] = useState<TranWorkerOutput | null>(null);
+  const [dcResult, setDcResult] = useState<DcWorkerOutput | null>(null);
+  const [mcResult, setMcResult] = useState<StepMcResult | null>(null);
 
   const historyRef = useRef<{ past: CircuitDocument[]; future: CircuitDocument[] }>({ past: [], future: [] });
   const engineRef = useRef<LiveSimEngine | null>(null);
   if (!engineRef.current) engineRef.current = new LiveSimEngine();
   const engine = engineRef.current;
+
+  const workerRef = useRef<AnalysisClient | null>(null);
+  if (!workerRef.current) workerRef.current = new AnalysisClient();
+  const lastTuneRef = useRef(0);
+
+  useEffect(() => () => workerRef.current?.dispose(), []);
 
   const compiled = useMemo(() => compileTopology(doc), [doc]);
 
@@ -228,12 +245,33 @@ export function App() {
     }));
   };
 
+  const triggerAnalysisSuite = useCallback(async (targetDoc: CircuitDocument) => {
+    const cli = workerRef.current;
+    if (!cli) return;
+    const op = runOpAnalysis(compileTopology(targetDoc), targetDoc);
+    engine.store.nodeVoltages.set(op.nodeVoltages);
+    const [ac, tr] = await Promise.all([
+      cli.runAc(targetDoc),
+      cli.runTran(targetDoc)
+    ]);
+    if (ac) setAcResult(ac);
+    if (tr) setTranResult(tr);
+  }, [engine]);
+
   const handleSetLiveParam = (compId: string, key: string, val: number | string) => {
     engine.setParam(compId, key, val);
-    setDoc((prev) => ({
-      ...prev,
-      components: prev.components.map((c) => (c.id === compId ? { ...c, params: { ...c.params, [key]: val } } : c))
-    }));
+    const nextDoc: CircuitDocument = {
+      ...doc,
+      components: doc.components.map((c) => (c.id === compId ? { ...c, params: { ...c.params, [key]: val } } : c))
+    };
+    setDoc(nextDoc);
+    if (mode === 'analysis') {
+      const now = performance.now();
+      if (now - lastTuneRef.current >= 45) {
+        lastTuneRef.current = now;
+        void workerRef.current?.runAc(nextDoc).then((res) => { if (res) setAcResult(res); });
+      }
+    }
   };
 
   const handleUpdateComponent = (id: string, patch: Partial<ComponentInstance>) => {
@@ -351,6 +389,28 @@ export function App() {
             selectedCompId={selectedCompId}
             activeTab={instrumentTab}
             onChangeTab={setInstrumentTab}
+            tranOverlay={mode === 'analysis' ? tranResult : null}
+            bodePanel={
+              <RfBodeCanvas
+                acResult={acResult}
+                noiseResult={noiseResult}
+                onRunAc={() => { void workerRef.current?.runAc(doc).then((r) => { if (r) setAcResult(r); }); }}
+                onRunNoise={() => { void workerRef.current?.runNoise(doc).then((r) => { if (r) setNoiseResult(r); }); }}
+              />
+            }
+            dcFftPanel={
+              <DcFftCanvas
+                dcResult={dcResult}
+                mcResult={mcResult}
+                tranResult={tranResult}
+                onRunDc={() => { void workerRef.current?.runDc(doc).then((r) => { if (r) setDcResult(r); }); }}
+                onRunMc={() => {
+                  const targetNet = compiled.nodeNames.find((n) => n !== 'GND') ?? 'GND';
+                  void workerRef.current?.runStepMc(doc, { kind: 'montecarlo', runs: doc.analysis?.monteCarloRuns ?? 30, targetNet }).then((r) => { if (r) setMcResult(r); });
+                }}
+                onRunTran={() => { void workerRef.current?.runTran(doc).then((r) => { if (r) setTranResult(r); }); }}
+              />
+            }
           />
         </div>
 
@@ -380,9 +440,8 @@ export function App() {
           onRemoveTuneSlider={(id) => commitDoc({ ...doc, sliders: doc.sliders.filter((s) => s.id !== id) }, true)}
           onUpdateAnalysis={(patch) => commitDoc({ ...doc, analysis: { ...doc.analysis, ...patch } }, false)}
           onRunAnalysis={() => {
-            const op = runOpAnalysis(compiled, doc);
-            engine.store.nodeVoltages.set(op.nodeVoltages);
             setShowOpOverlays(true);
+            void triggerAnalysisSuite(doc);
           }}
           onUpdateDirectives={(directives, params) => commitDoc({ ...doc, directives, params }, false)}
         />
