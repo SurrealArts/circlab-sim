@@ -1,0 +1,54 @@
+server {
+    listen ${PORT};
+    listen [::]:${PORT};
+    server_name _;
+    absolute_redirect off;
+    port_in_redirect off;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    gzip on;
+    gzip_vary on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml font/woff2;
+
+    location = /healthz {
+        access_log off;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+        try_files /healthz.json =404;
+    }
+
+    location = /circlab/healthz {
+        access_log off;
+        default_type application/json;
+        add_header Cache-Control "no-store";
+        try_files /healthz.json =404;
+    }
+
+    location = /circlab {
+        return 301 /circlab/;
+    }
+
+    location /circlab/assets/ {
+        alias /usr/share/nginx/html/assets/;
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    location /circlab/ {
+        alias /usr/share/nginx/html/;
+        try_files $uri $uri/ /circlab/index.html;
+    }
+
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

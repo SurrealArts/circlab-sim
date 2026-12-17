@@ -1,0 +1,97 @@
+name: Build and Push GHCR Image
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Enforce version-bump-only release commit gate
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$TAG_NAME' does not match vX.Y.Z"
+            exit 1
+          fi
+          ver="${BASH_REMATCH[1]}"
+          subject="$(git log -1 --format=%s HEAD)"
+          expected_subject="chore(release): ${ver}"
+          if [ "$subject" != "$expected_subject" ]; then
+            echo "::error::Commit subject '$subject' must equal '$expected_subject'"
+            exit 1
+          fi
+
+          changed_files="$(git diff-tree --no-commit-id --name-only -r --root HEAD)"
+          if [ -z "$changed_files" ]; then
+            echo "::error::Release commit has no changed files"
+            exit 1
+          fi
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              VERSION|package.json|README.md) ;;
+              *)
+                echo "::error::Commit is not version-bump-only; unexpected modified file: $file"
+                exit 1
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          python3 tools/check_version.py
+          file_ver="$(tr -d ' \r\n' < VERSION)"
+          if [ "$file_ver" != "$ver" ]; then
+            echo "::error::VERSION '$file_ver' does not match tag '$TAG_NAME'"
+            exit 1
+          fi
+          echo "IMAGE_TAG=v${ver}" >> "$GITHUB_ENV"
+          echo "IMAGE_OWNER=${OWNER,,}" >> "$GITHUB_ENV"
+          echo "Release gate passed for v${ver}"
+
+      - name: Setup pnpm & Node.js
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Run unit tests & build
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm run build
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ env.IMAGE_OWNER }}/circlab-sim:${{ env.IMAGE_TAG }}
+            ghcr.io/${{ env.IMAGE_OWNER }}/circlab-sim:latest
