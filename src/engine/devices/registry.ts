@@ -40,6 +40,14 @@ import {
   SpdtModel,
   SpstModel
 } from './interactive';
+import { BjtModel, DiodeModel, JfetModel, MosfetModel } from './semiconductors';
+import {
+  AnalogSwitchModel,
+  ComparatorModel,
+  Ne555Model,
+  OpAmpModel,
+  RegulatorModel
+} from './analogIcs';
 
 const NOOP_MODEL: DeviceModel = {
   extraVarCount: () => 0,
@@ -86,7 +94,19 @@ const registry = new Map<ComponentType, DeviceModel>([
   ['sevenSeg', SevenSegModel],
   ['hexDisplay', HexDisplayModel],
   ['logicProbe', LogicProbeModel],
-  ['speaker', SpeakerModel]
+  ['speaker', SpeakerModel],
+  ['diode', DiodeModel],
+  ['zener', DiodeModel],
+  ['npn', BjtModel],
+  ['pnp', BjtModel],
+  ['nmos', MosfetModel],
+  ['pmos', MosfetModel],
+  ['njfet', JfetModel],
+  ['opamp', OpAmpModel],
+  ['comparator', ComparatorModel],
+  ['ne555', Ne555Model],
+  ['regulator', RegulatorModel],
+  ['analogSwitch', AnalogSwitchModel]
 ]);
 
 export function registerDeviceModel(type: ComponentType, model: DeviceModel): void {
