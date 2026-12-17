@@ -1,0 +1,425 @@
+import { compileTopology, computeWireCurrents, type CompiledCircuit } from '../compiler/topology';
+import { GMIN_DEFAULT, type IntegrationMethod, nodeV } from '../devices/interface';
+import type { CircuitDocument, ProbeDef } from '../model/types';
+import { parseSiValue } from '../utils/si';
+import { SimStore } from '../../store/simStore';
+import { buildIslandRuntimes, type IslandRuntime } from './circuitBuilder';
+import { runOpAnalysis } from './opSolver';
+
+/**
+ * Real-time 60fps interactive circuit engine.
+ * Runs Trapezoidal integration with an automatic 2-step Backward Euler damper
+ * after switch toggles or digital edges, obeying an 8 ms/frame CPU budget.
+ */
+export class LiveSimEngine {
+  readonly store = new SimStore();
+  private doc!: CircuitDocument;
+  private compiled!: CompiledCircuit;
+  private runtimes: IslandRuntime[] = [];
+  private baseDt = 2e-5;
+  private curDt = 2e-5;
+  private minDt = 5e-9;
+  private goodSteps = 0;
+  private beDamperSteps = 0;
+
+  getCompiled(): CompiledCircuit | undefined {
+    return this.compiled;
+  }
+
+  loadCircuit(doc: CircuitDocument, solveInitialDc = true): void {
+    this.doc = structuredClone(doc);
+    this.compiled = compileTopology(this.doc);
+    this.store.resize(this.compiled.nodeCount, this.compiled.wireSegments.length);
+    this.store.nodeNames = [...this.compiled.nodeNames];
+    this.store.simTime = 0;
+    this.store.stepCount = 0;
+    this.store.converged = true;
+    this.store.clearScope();
+    this.syncProbeMeta();
+
+    this.curDt = this.baseDt;
+    this.beDamperSteps = 2;
+    this.goodSteps = 0;
+
+    if (solveInitialDc) {
+      const op = runOpAnalysis(this.compiled, this.doc);
+      this.runtimes = op.runtimes;
+      this.store.nodeVoltages.set(op.nodeVoltages);
+      this.store.converged = op.converged;
+      this.syncStoreFromRuntimes(0);
+    } else {
+      this.runtimes = buildIslandRuntimes(this.compiled, this.doc);
+      for (const rt of this.runtimes) {
+        for (const slot of rt.slots) {
+          if (slot.comp.type === 'capacitor' || slot.comp.type === 'polCapacitor') {
+            slot.state.vPrev = parseSiValue(slot.comp.params.initialV, this.doc.params) ?? 0;
+          }
+        }
+      }
+      this.syncStoreFromRuntimes(0);
+    }
+  }
+
+  private syncProbeMeta(): void {
+    this.store.scopeChannelActive = [false, false, false, false];
+    this.store.scopeChannelLabels = ['CH1', 'CH2', 'CH3', 'CH4'];
+    for (const p of this.doc.probes) {
+      const idx = p.channel - 1;
+      if (idx >= 0 && idx < 4) {
+        this.store.scopeChannelActive[idx] = true;
+        this.store.scopeChannelLabels[idx] = p.label ?? p.targetA;
+      }
+    }
+  }
+
+  setTimeStep(dt: number): void {
+    this.baseDt = Math.max(1e-8, Math.min(1e-2, dt));
+    this.curDt = this.baseDt;
+    for (const rt of this.runtimes) rt.linearFactored = false;
+  }
+
+  toggleInteractive(compId: string): void {
+    const comp = this.doc.components.find((c) => c.id === compId);
+    if (!comp) return;
+    if (comp.type === 'spst') {
+      comp.params.closed = Number(comp.params.closed ?? 0) === 1 ? 0 : 1;
+    } else if (comp.type === 'spdt' || comp.type === 'dpdt') {
+      comp.params.position = Number(comp.params.position ?? 0) === 1 ? 0 : 1;
+    } else if (comp.type === 'logicInput') {
+      comp.params.state = Number(comp.params.state ?? 0) === 1 ? 0 : 1;
+    }
+    this.onComponentMutated(compId, comp.params);
+  }
+
+  setParam(compId: string, key: string, value: number | string): void {
+    const comp = this.doc.components.find((c) => c.id === compId);
+    if (!comp) return;
+    comp.params[key] = value;
+    this.onComponentMutated(compId, { [key]: value });
+  }
+
+  private onComponentMutated(compId: string, updated: Record<string, number | string>): void {
+    for (const rt of this.runtimes) {
+      let touched = false;
+      for (const slot of rt.slots) {
+        if (slot.comp.id === compId || slot.comp.id.endsWith(`:${compId}`)) {
+          Object.assign(slot.comp.params, updated);
+          touched = true;
+        }
+      }
+      if (touched) rt.linearFactored = false;
+    }
+    this.beDamperSteps = 2;
+  }
+
+  resetBlownParts(): void {
+    for (const rt of this.runtimes) {
+      for (const slot of rt.slots) {
+        slot.state.blown = false;
+        slot.state.energyOverload = 0;
+        slot.state.visual.blown = false;
+      }
+      rt.linearFactored = false;
+    }
+    this.beDamperSteps = 2;
+  }
+
+  reset(): void {
+    this.loadCircuit(this.doc, true);
+  }
+
+  getNodeVoltageByName(name: string): number {
+    const idx = this.compiled.nodeNames.indexOf(name);
+    return idx >= 0 ? (this.store.nodeVoltages[idx] ?? 0) : 0;
+  }
+
+  /** Executes as many substeps as fit inside `budgetMs` (default 8ms) up to `targetSteps`. */
+  stepFrame(targetSteps = 40, budgetMs = 8): void {
+    if (!this.store.running || !this.compiled) return;
+    const t0 = performance.now();
+    let done = 0;
+    while (done < targetSteps) {
+      this.stepOne(this.curDt);
+      done++;
+      if ((done & 7) === 0 && performance.now() - t0 >= budgetMs) break;
+    }
+    this.store.lastFrameSimMs = performance.now() - t0;
+    this.syncStoreFromRuntimes(done * this.curDt);
+  }
+
+  advanceSteps(steps: number, dt = this.baseDt): void {
+    this.curDt = dt;
+    for (let i = 0; i < steps; i++) {
+      this.stepOne(this.curDt);
+    }
+    this.syncStoreFromRuntimes(steps * this.curDt);
+  }
+
+  advanceToTime(targetTime: number, dt = this.baseDt): void {
+    this.curDt = dt;
+    let guard = 0;
+    while (this.store.simTime < targetTime - 1e-12 && guard++ < 200000) {
+      const stepDt = Math.min(this.curDt, targetTime - this.store.simTime);
+      this.stepOne(stepDt);
+    }
+    this.syncStoreFromRuntimes(dt);
+  }
+
+  private stepOne(dt: number): void {
+    const method: IntegrationMethod = this.beDamperSteps > 0 ? 'be' : 'trap';
+    const nextTime = this.store.simTime + dt;
+    const params = this.doc.params ?? {};
+
+    for (const rt of this.runtimes) {
+      if (rt.totalVars === 0) continue;
+      let stepAccepted = false;
+
+      // Linear time-invariant static cache check (no AC sources / nonlinear / dynamic / digital)
+      const hasTimeVaryingSource = rt.slots.some(
+        (s) => s.comp.type === 'acSource' || s.comp.type === 'clock' || s.comp.type === 'rfPort' || s.comp.type === 'relay'
+      );
+
+      if (!rt.isNonlinear && !rt.isDynamic && !rt.hasDigital && !hasTimeVaryingSource && rt.linearFactored && rt.cachedMethod === method && rt.cachedDt === dt) {
+        rt.mna.restoreRhsOnly();
+        rt.mna.solve(rt.x);
+        rt.xPrev.set(rt.x);
+        stepAccepted = true;
+      }
+
+      if (!stepAccepted) {
+        const ok = this.solveIslandStep(rt, method, dt, nextTime, params);
+        if (!ok && this.curDt > this.minDt * 2) {
+          this.curDt = Math.max(this.minDt, this.curDt * 0.5);
+          this.goodSteps = 0;
+          this.beDamperSteps = Math.max(this.beDamperSteps, 1);
+          return;
+        }
+        if (ok && !rt.isNonlinear && !rt.isDynamic && !rt.hasDigital && !hasTimeVaryingSource) {
+          rt.mna.snapshotLinear();
+          rt.linearFactored = true;
+          rt.cachedMethod = method;
+          rt.cachedDt = dt;
+        }
+        this.store.converged = ok;
+      }
+
+      // Update device histories
+      for (const slot of rt.slots) {
+        slot.model.updateHistory({
+          nodes: slot.localNodes,
+          extraRows: slot.extraRows,
+          internalNodes: slot.internalNodes,
+          comp: slot.comp,
+          state: slot.state,
+          params,
+          x: rt.x,
+          dt,
+          method,
+          time: nextTime
+        });
+      }
+
+      // Step event-driven digital logic after analog solve
+      if (rt.hasDigital) {
+        let anyDigChanged = false;
+        for (const slot of rt.slots) {
+          if (slot.model.stepDigital?.({
+            nodes: slot.localNodes,
+            comp: slot.comp,
+            state: slot.state,
+            x: rt.x,
+            time: nextTime,
+            dt
+          })) {
+            anyDigChanged = true;
+          }
+        }
+        if (anyDigChanged) {
+          this.beDamperSteps = Math.max(this.beDamperSteps, 2);
+        }
+      }
+    }
+
+    if (this.beDamperSteps > 0) this.beDamperSteps--;
+    this.store.simTime = nextTime;
+    this.store.stepCount++;
+
+    // Sample probes into oscilloscope & audio ring buffers
+    this.sampleStepOutputs(dt);
+
+    if (this.goodSteps >= 3 && this.curDt < this.baseDt) {
+      this.curDt = Math.min(this.baseDt, this.curDt * 2);
+      this.goodSteps = 0;
+    }
+  }
+
+  private solveIslandStep(
+    rt: IslandRuntime,
+    method: IntegrationMethod,
+    dt: number,
+    time: number,
+    params: Record<string, number>
+  ): boolean {
+    const { mna, x, xPrev, slots } = rt;
+    const maxIter = rt.isNonlinear ? 45 : 1;
+
+    for (let iter = 0; iter < maxIter; iter++) {
+      mna.clear();
+      for (const ln of rt.localBleedNodes) mna.stampConductance(ln, 0, 1e-8);
+
+      // Dynamic gmin rescue if NR struggles past 20 iterations
+      const gmin = iter > 20 ? Math.min(1e-2, Math.pow(10, -10 + (iter - 20) * 0.4)) : GMIN_DEFAULT;
+      for (const slot of slots) {
+        slot.model.stampLinear?.({
+          mna,
+          nodes: slot.localNodes,
+          extraRows: slot.extraRows,
+          internalNodes: slot.internalNodes,
+          comp: slot.comp,
+          state: slot.state,
+          params,
+          time,
+          sourceScale: 1,
+          gmin
+        });
+        slot.model.stampTransient?.(
+          {
+            mna,
+            nodes: slot.localNodes,
+            extraRows: slot.extraRows,
+            internalNodes: slot.internalNodes,
+            comp: slot.comp,
+            state: slot.state,
+            params,
+            time,
+            sourceScale: 1,
+            gmin
+          },
+          method,
+          dt
+        );
+      }
+
+      let nlOk = true;
+      for (const slot of slots) {
+        if (slot.model.stampNonlinear) {
+          const ok = slot.model.stampNonlinear({
+            mna,
+            nodes: slot.localNodes,
+            extraRows: slot.extraRows,
+            internalNodes: slot.internalNodes,
+            comp: slot.comp,
+            state: slot.state,
+            params,
+            time,
+            sourceScale: 1,
+            gmin,
+            xPrev,
+            dt,
+            isDc: false,
+            converged: true,
+            reltol: 1e-3,
+            vntol: 1e-5,
+            abstol: 1e-10
+          });
+          if (!ok) nlOk = false;
+        }
+      }
+
+      if (!mna.factor()) return false;
+      mna.solve(x);
+
+      let maxDiff = 0;
+      for (let i = 0; i < rt.localNodeCount; i++) {
+        const diff = Math.abs(x[i] - xPrev[i]);
+        const tol = 1e-3 * Math.max(Math.abs(x[i]), Math.abs(xPrev[i])) + 1e-5;
+        if (diff > tol) maxDiff = Math.max(maxDiff, diff);
+        xPrev[i] = x[i];
+      }
+      for (let i = rt.localNodeCount; i < rt.totalVars; i++) xPrev[i] = x[i];
+
+      if (!rt.isNonlinear || (nlOk && maxDiff === 0 && iter >= 1)) {
+        if (iter < 4) this.goodSteps++;
+        else this.goodSteps = 0;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private sampleStepOutputs(dt: number): void {
+    // Update node voltages fast from runtimes before reading probes
+    for (const rt of this.runtimes) {
+      for (const gn of rt.island.globalNodeIds) {
+        const ln = rt.island.localNodeMap.get(gn) ?? 0;
+        this.store.nodeVoltages[gn] = ln > 0 ? rt.x[ln - 1] : 0;
+      }
+    }
+
+    const chVals: [number, number, number, number] = [0, 0, 0, 0];
+    for (const probe of this.doc.probes) {
+      const idx = probe.channel - 1;
+      if (idx < 0 || idx >= 4) continue;
+      chVals[idx] = this.evalProbeValue(probe);
+    }
+    this.store.pushScopeSample(chVals[0], chVals[1], chVals[2], chVals[3], dt);
+
+    // Speaker audio sample
+    for (const rt of this.runtimes) {
+      for (const slot of rt.slots) {
+        if (slot.comp.type === 'speaker' && Number(slot.comp.params.muted ?? 0) !== 1) {
+          this.store.pushAudioSample(slot.state.vPrev);
+        }
+      }
+    }
+  }
+
+  private evalProbeValue(probe: ProbeDef): number {
+    if (probe.kind === 'voltage') {
+      return this.getNodeVoltageByName(probe.targetA);
+    }
+    if (probe.kind === 'diff') {
+      return this.getNodeVoltageByName(probe.targetA) - this.getNodeVoltageByName(probe.targetB ?? 'GND');
+    }
+    if (probe.kind === 'current') {
+      return this.store.componentCurrents.get(probe.targetA) ?? 0;
+    }
+    if (probe.kind === 'power') {
+      return this.store.componentPowers.get(probe.targetA) ?? 0;
+    }
+    return 0;
+  }
+
+  private syncStoreFromRuntimes(elapsedFrameDt: number): void {
+    for (const rt of this.runtimes) {
+      for (const gn of rt.island.globalNodeIds) {
+        const ln = rt.island.localNodeMap.get(gn) ?? 0;
+        this.store.nodeVoltages[gn] = ln > 0 ? rt.x[ln - 1] : 0;
+      }
+      for (const slot of rt.slots) {
+        slot.pins.forEach((p, idx) => {
+          this.store.pinCurrents.set(`${slot.comp.id}:${p.id}`, slot.state.pinCurrents[idx] ?? 0);
+        });
+        this.store.componentCurrents.set(slot.comp.id, slot.state.pinCurrents[0] ?? 0);
+        this.store.componentPowers.set(slot.comp.id, slot.state.powerW);
+        this.store.visualStates.set(slot.comp.id, { ...slot.state.visual });
+      }
+    }
+
+    computeWireCurrents(this.compiled, this.store.pinCurrents, this.store.wireCurrents);
+
+    // Advance log-compressed current dot phases (with anti-aliasing speed clamp)
+    const spacing = 16;
+    const stepScale = Math.max(0.016, elapsedFrameDt * 60);
+    for (let i = 0; i < this.store.wireCurrents.length; i++) {
+      const cur = this.store.wireCurrents[i];
+      if (Math.abs(cur) < 1e-7) continue;
+      const speed = Math.sign(cur) * Math.min(5.5, 2.2 * Math.log1p(Math.abs(cur) / 1e-4));
+      this.store.wireDotPhases[i] =
+        (this.store.wireDotPhases[i] + speed * stepScale + spacing * 4) % spacing;
+    }
+
+    // Check nodeV import unused suppression
+    void nodeV;
+  }
+}
