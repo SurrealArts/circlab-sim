@@ -7,6 +7,9 @@ import { InstrumentDock, type InstrumentTab } from './components/instruments/Ins
 import { RfBodeCanvas } from './components/instruments/RfBodeCanvas';
 import { DcFftCanvas } from './components/instruments/DcFftCanvas';
 import { FilterStudio } from './components/filter/FilterStudio';
+import { ImportExportDialog } from './components/dialogs/ImportExportDialog';
+import { ReferenceDialog } from './components/dialogs/ReferenceDialog';
+import { PRESET_LIBRARY } from './data/presets';
 import type { ErcDiagnostic } from './engine/compiler/topology';
 import { compileTopology } from './engine/compiler/topology';
 import type { CircuitDocument, ComponentInstance, Point, TuneSliderDef } from './engine/model/types';
@@ -20,34 +23,7 @@ import { AnalysisClient, type DcWorkerOutput, type TranWorkerOutput } from './wo
 const STORAGE_KEY = 'circlab-sim:state:v1';
 const MAX_HISTORY = 50;
 
-const STARTER_DOC: CircuitDocument = {
-  version: 1,
-  title: 'DC Voltage Divider & LED Lab',
-  components: [
-    { id: 'v1', refDes: 'V1', type: 'dcVoltage', x: 80, y: 160, rotation: 0, params: { voltage: 5 } },
-    { id: 'g1', refDes: 'GND1', type: 'ground', x: 80, y: 224, rotation: 0, params: {} },
-    { id: 'sw1', refDes: 'SW1', type: 'spst', x: 160, y: 128, rotation: 0, params: { closed: 1 } },
-    { id: 'r1', refDes: 'R1', type: 'resistor', x: 256, y: 128, rotation: 0, params: { resistance: 220 } },
-    { id: 'd1', refDes: 'D1', type: 'led', x: 336, y: 160, rotation: 90, params: { color: 'red', maxCurrent: 0.035, nomCurrent: 0.015 } }
-  ],
-  wires: [
-    { id: 'w1', points: [{ x: 80, y: 128 }, { x: 128, y: 128 }] },
-    { id: 'w2', points: [{ x: 192, y: 128 }, { x: 224, y: 128 }] },
-    { id: 'w3', points: [{ x: 288, y: 128 }, { x: 336, y: 128 }] },
-    { id: 'w4', points: [{ x: 80, y: 192 }, { x: 336, y: 192 }] }
-  ],
-  netLabels: [
-    { id: 'nl1', name: 'VIN', x: 80, y: 128 },
-    { id: 'nl2', name: 'VLED', x: 336, y: 128 }
-  ],
-  probes: [
-    { id: 'pr1', channel: 1, kind: 'voltage', targetA: 'VLED', label: 'V(VLED)' }
-  ],
-  sliders: [],
-  params: {},
-  directives: [],
-  subcircuits: []
-};
+const STARTER_DOC: CircuitDocument = PRESET_LIBRARY[0].doc;
 
 const BLANK_DOC: CircuitDocument = {
   version: 1,
@@ -62,9 +38,11 @@ const BLANK_DOC: CircuitDocument = {
   subcircuits: []
 };
 
-const INITIAL_PRESETS: PresetMeta[] = [
-  { id: 'starter-led', name: 'Starter: Switch + 220Ω + LED', category: 'Basics' }
-];
+const PRESET_METAS: PresetMeta[] = PRESET_LIBRARY.map((p) => ({
+  id: p.id,
+  name: p.name,
+  category: p.category
+}));
 
 function loadSavedState(): { doc: CircuitDocument; presetId: string } {
   try {
@@ -72,13 +50,13 @@ function loadSavedState(): { doc: CircuitDocument; presetId: string } {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed?.doc && Array.isArray(parsed.doc.components)) {
-        return { doc: parsed.doc, presetId: parsed.presetId ?? 'starter-led' };
+        return { doc: parsed.doc, presetId: parsed.presetId ?? PRESET_LIBRARY[0].id };
       }
     }
   } catch {
     // ignore corrupt storage
   }
-  return { doc: STARTER_DOC, presetId: 'starter-led' };
+  return { doc: STARTER_DOC, presetId: PRESET_LIBRARY[0].id };
 }
 
 export function App() {
@@ -100,6 +78,8 @@ export function App() {
   const [tranResult, setTranResult] = useState<TranWorkerOutput | null>(null);
   const [dcResult, setDcResult] = useState<DcWorkerOutput | null>(null);
   const [mcResult, setMcResult] = useState<StepMcResult | null>(null);
+  const [importExportTab, setImportExportTab] = useState<'import' | 'export' | null>(null);
+  const [refOpen, setRefOpen] = useState(false);
 
   const historyRef = useRef<{ past: CircuitDocument[]; future: CircuitDocument[] }>({ past: [], future: [] });
   const engineRef = useRef<LiveSimEngine | null>(null);
@@ -334,11 +314,15 @@ export function App() {
         tool={tool}
         onToolChange={setTool}
         presetId={presetId}
-        presets={INITIAL_PRESETS}
+        presets={PRESET_METAS}
         onSelectPreset={(id) => {
+          const entry = PRESET_LIBRARY.find((p) => p.id === id);
+          if (!entry) return;
           setPresetId(id);
-          commitDoc(STARTER_DOC, true);
+          commitDoc(entry.doc, true);
+          setSelectedIds(new Set());
           setFitSignal((s) => s + 1);
+          if (mode === 'analysis') void triggerAnalysisSuite(entry.doc);
         }}
         onNewBlank={() => {
           commitDoc(BLANK_DOC, true);
@@ -350,9 +334,9 @@ export function App() {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onFitView={() => setFitSignal((s) => s + 1)}
-        onOpenImportExport={() => {}}
+        onOpenImportExport={(tab) => setImportExportTab(tab)}
         onToggleTheme={toggleTheme}
-        onOpenReference={() => {}}
+        onOpenReference={() => setRefOpen(true)}
       />
 
       {mode === 'filter' ? (
@@ -460,6 +444,22 @@ export function App() {
         />
         </main>
       )}
+
+      <ImportExportDialog
+        openTab={importExportTab}
+        onClose={() => setImportExportTab(null)}
+        doc={doc}
+        acResult={acResult}
+        tranResult={tranResult}
+        onImportDoc={(nextDoc) => {
+          commitDoc(nextDoc, true);
+          setSelectedIds(new Set());
+          setFitSignal((s) => s + 1);
+          if (mode === 'analysis') void triggerAnalysisSuite(nextDoc);
+        }}
+      />
+
+      <ReferenceDialog open={refOpen} onClose={() => setRefOpen(false)} />
     </div>
   );
 }

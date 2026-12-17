@@ -128,7 +128,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
     let cancelled = false;
     const fStart = Math.max(1, fcHz / 50);
     const fStop = Math.max(fStart * 100, fcHz * 50);
-    const cfg = { acStartHz: fStart, acStopHz: fStop, acPointsPerDec: 22 };
+    const cfg = { acStartHz: fStart, acStopHz: fStop, acPointsPerDecade: 22 };
 
     const timer = setTimeout(async () => {
       try {
