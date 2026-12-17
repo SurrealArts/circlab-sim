@@ -147,6 +147,17 @@ export function renderActiveLayer(
       }
       segCursor++;
     }
+    // Draw customizable pinch/bend handles on intermediate vertices of selected wires
+    if (isSel && wire.points.length > 2) {
+      ctx.fillStyle = theme.accent;
+      ctx.strokeStyle = theme.surface;
+      ctx.lineWidth = 1.2;
+      for (let i = 1; i + 1 < wire.points.length; i++) {
+        const pt = wire.points[i];
+        ctx.fillRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
+        ctx.strokeRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
+      }
+    }
   }
 
   // 2. Wire junction dots
@@ -336,13 +347,28 @@ function findProbeCoord(
   return null;
 }
 
+export type SchematicHit =
+  | { kind: 'component'; id: string }
+  | { kind: 'wireVertex'; wireId: string; vertexIdx: number; pos: Point }
+  | { kind: 'wire'; id: string; nodeId: number; segIdx: number }
+  | { kind: 'pin'; compId: string; pinId: string; pos: Point };
+
 export function hitTestSchematic(
   wx: number,
   wy: number,
   doc: CircuitDocument,
   compiled: CompiledCircuit | undefined
-): { kind: 'component'; id: string } | { kind: 'wire'; id: string; nodeId: number } | { kind: 'pin'; compId: string; pinId: string; pos: Point } | null {
-  // Check pins first (8px radius)
+): SchematicHit | null {
+  // Check wire pinch vertices on multi-segment wires first (9px radius)
+  for (const wire of doc.wires) {
+    for (let i = 1; i + 1 < wire.points.length; i++) {
+      const vp = wire.points[i];
+      if (Math.hypot(wx - vp.x, wy - vp.y) <= 9) {
+        return { kind: 'wireVertex', wireId: wire.id, vertexIdx: i, pos: vp };
+      }
+    }
+  }
+  // Check pins (8px radius)
   for (const comp of doc.components) {
     for (const p of getComponentPins(comp, doc)) {
       const wp = getPinWorldPos(comp, p);
@@ -368,7 +394,7 @@ export function hitTestSchematic(
       if (a.x === b.x && a.y === b.y) continue;
       if (distToSeg(wx, wy, a.x, a.y, b.x, b.y) <= 7) {
         const nid = compiled?.wireSegments[segCursor]?.nodeId ?? 0;
-        return { kind: 'wire', id: wire.id, nodeId: nid };
+        return { kind: 'wire', id: wire.id, nodeId: nid, segIdx: i };
       }
       segCursor++;
     }

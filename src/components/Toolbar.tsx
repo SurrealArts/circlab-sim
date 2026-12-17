@@ -134,6 +134,7 @@ export function Toolbar({
                 {p.name}
               </option>
             ))}
+            {presetId === 'custom' && <option value="custom">Custom / Synthesized</option>}
           </select>
           <button type="button" className="btn" onClick={onNewBlank} title="New blank schematic">
             <Plus size={13} aria-hidden="true" />

@@ -73,6 +73,10 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .zoom-pct {
@@ -135,4 +139,36 @@
 .cmd-palette-item.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+@media (max-width: 768px) {
+  .canvas-hud-top {
+    top: 6px;
+    left: 6px;
+    right: 6px;
+  }
+  .canvas-hud-banner {
+    padding: 3px 6px;
+    gap: 4px;
+    font-size: 11px;
+    flex-wrap: wrap;
+    max-width: 65%;
+  }
+  .canvas-hover-readout {
+    display: none;
+  }
+  .canvas-hud-bottom {
+    bottom: 6px;
+    left: 6px;
+    right: 6px;
+  }
+  .quick-controls-strip {
+    max-width: 58%;
+    padding: 3px 6px;
+    font-size: 11px;
+  }
+  .zoom-cluster {
+    padding: 3px 6px;
+    gap: 3px;
+  }
 }

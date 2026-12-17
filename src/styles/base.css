@@ -23,6 +23,26 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+.topbar,
+.rail-pane,
+.canvas-pane,
+.dock-header,
+.dock-controls,
+.side-tabs {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+select,
+code,
+pre,
+dialog {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 button,
 input,
 select,

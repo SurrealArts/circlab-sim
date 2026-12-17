@@ -20,6 +20,14 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
   const [view, setView] = useState<SubView>('fft');
   const [fftWin, setFftWin] = useState<FftWindow>('hann');
   const [mathExpr, setMathExpr] = useState('V(OUT)');
+  const [, setThemeTick] = useState(0);
+  useEffect(() => {
+    const obs = new MutationObserver(() => setThemeTick((n) => n + 1));
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => obs.disconnect();
+  }, []);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const fftResult = useMemo(() => {
@@ -60,9 +68,18 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
     ctx.fillStyle = theme.isDark ? '#070b12' : '#f8fafd';
     ctx.fillRect(0, 0, w, h);
 
-    const pad = 32;
-    const pw = w - pad * 2;
-    const ph = h - pad * 1.4;
+    const pad = 42;
+    const pw = Math.max(20, w - pad - 14);
+    const ph = Math.max(20, h - 34);
+
+    ctx.strokeStyle = theme.gridLine;
+    ctx.beginPath();
+    for (let i = 0; i <= 4; i++) {
+      const y = 12 + (i / 4) * ph;
+      ctx.moveTo(pad, y);
+      ctx.lineTo(w - 14, y);
+    }
+    ctx.stroke();
 
     if (view === 'dc' && dcResult && dcResult.series.length > 0) {
       let minY = Infinity;
@@ -86,8 +103,14 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
         }
         ctx.stroke();
       });
+      ctx.fillStyle = theme.textSecondary;
+      ctx.font = '500 10px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(formatSiValue(maxY, 'V', 2), pad - 4, 20);
+      ctx.fillText(formatSiValue(minY, 'V', 2), pad - 4, 12 + ph);
+      ctx.textAlign = 'center';
+      ctx.fillText(dcResult.xLabel, pad + pw * 0.5, h - 6);
     } else if (view === 'mc' && mcResult) {
-      // Histogram of scalarSamples
       const bins = 12;
       const counts = new Int32Array(bins);
       const span = Math.max(1e-9, mcResult.max - mcResult.min);
@@ -102,6 +125,11 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
         const bh = (counts[b] / maxC) * ph;
         ctx.fillRect(pad + b * bw + 2, 12 + ph - bh, Math.max(4, bw - 4), bh);
       }
+      ctx.fillStyle = theme.textSecondary;
+      ctx.font = '500 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${mcResult.min.toFixed(3)} V`, pad + 20, h - 6);
+      ctx.fillText(`${mcResult.max.toFixed(3)} V`, w - 34, h - 6);
     } else if (view === 'fft' && fftResult) {
       ctx.strokeStyle = theme.chColors[0];
       ctx.lineWidth = 1.6;
@@ -114,6 +142,15 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
         else ctx.lineTo(x, y);
       }
       ctx.stroke();
+      ctx.fillStyle = theme.textSecondary;
+      ctx.font = '500 10px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText('+20 dB', pad - 4, 20);
+      ctx.fillText('-100 dB', pad - 4, 12 + ph);
+      ctx.textAlign = 'center';
+      const maxF = fftResult.freqs[fftResult.freqs.length - 1] ?? 1000;
+      ctx.fillText('0 Hz', pad + 14, h - 6);
+      ctx.fillText(formatSiValue(maxF, 'Hz', 2), w - 34, h - 6);
     } else if (view === 'math' && mathSeries && mathSeries.length > 0) {
       let minY = Infinity;
       let maxY = -Infinity;
@@ -132,6 +169,11 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
         else ctx.lineTo(x, y);
       }
       ctx.stroke();
+      ctx.fillStyle = theme.textSecondary;
+      ctx.font = '500 10px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(maxY.toFixed(2), pad - 4, 20);
+      ctx.fillText(minY.toFixed(2), pad - 4, 12 + ph);
     } else {
       ctx.fillStyle = theme.textMuted;
       ctx.font = '500 12px sans-serif';

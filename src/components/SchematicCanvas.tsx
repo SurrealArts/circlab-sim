@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { readCanvasTheme } from '../canvas/colors';
-import { buildManhattanPoints, moveComponentPreservingWires, snapPoint } from '../canvas/router';
+import {
+  buildManhattanPoints,
+  dragWirePinchFromSnapshot,
+  dragWireSegmentFromSnapshot,
+  moveSelectionPreservingWires,
+  pinchWireAtPoint,
+  snapPoint
+} from '../canvas/router';
 import {
   hitTestSchematic,
   renderActiveLayer,
@@ -29,6 +36,8 @@ interface SchematicCanvasProps {
   onAddProbe: (kind: 'voltage' | 'diff' | 'current' | 'power', targetA: string, targetB?: string) => void;
   showOpOverlays: boolean;
   onToggleOpOverlays: () => void;
+  simRate: number;
+  onSimRateChange: (rate: number) => void;
   fitSignal: number;
   focusPoint: Point | null;
 }
@@ -47,6 +56,8 @@ export function SchematicCanvas({
   onAddProbe,
   showOpOverlays,
   onToggleOpOverlays,
+  simRate,
+  onSimRateChange,
   fitSignal,
   focusPoint
 }: SchematicCanvasProps) {
@@ -59,9 +70,27 @@ export function SchematicCanvas({
   const [showCurrentDots, setShowCurrentDots] = useState(true);
   const [showPowerHeatmap, setShowPowerHeatmap] = useState(false);
   const [colorblindSafe, setColorblindSafe] = useState(false);
+  const [detachMoveMode, setDetachMoveMode] = useState(false);
   const [hoverText, setHoverText] = useState('Hover any node or part');
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+
+  const activePointersRef = useRef<Map<number, Point>>(new Map());
+  const pinchZoomRef = useRef<{ dist: number; mid: Point } | null>(null);
+
+  type DragState =
+    | {
+        kind: 'components';
+        startWorld: Point;
+        origDoc: CircuitDocument;
+        compIds: Set<string>;
+        wireIds: Set<string>;
+        detach: boolean;
+        moved: boolean;
+        toggleOnReleaseCompId: string | null;
+      }
+    | { kind: 'wireVertex'; wireId: string; vertexIdx: number; origDoc: CircuitDocument; moved: boolean }
+    | { kind: 'wireSegment'; wireId: string; segIdx: number; origDoc: CircuitDocument; moved: boolean };
 
   // Mutable interaction state for 60fps rAF loop
   const interactionRef = useRef<{
@@ -70,7 +99,7 @@ export function SchematicCanvas({
     wireStart: Point | null;
     wirePreview: Point[] | undefined;
     wireFlip: boolean;
-    draggingCompId: string | null;
+    dragState: DragState | null;
     panning: boolean;
     panStart: Point;
     marqueeStart: Point | null;
@@ -85,7 +114,7 @@ export function SchematicCanvas({
     wireStart: null,
     wirePreview: undefined,
     wireFlip: false,
-    draggingCompId: null,
+    dragState: null,
     panning: false,
     panStart: { x: 0, y: 0 },
     marqueeStart: null,
@@ -95,6 +124,13 @@ export function SchematicCanvas({
     pulsePin: null,
     gridDirty: true
   });
+
+  // Reset hover readout when loading a different circuit/preset
+  useEffect(() => {
+    interactionRef.current.hoveredCompId = null;
+    interactionRef.current.hoveredNodeId = null;
+    setHoverText('Hover any node or part');
+  }, [doc.title, doc.components.length]);
 
   // Fit view to schematic bounds
   const fitView = useCallback(() => {
@@ -257,6 +293,7 @@ export function SchematicCanvas({
       else if (k === 'w') onToolChange('wire');
       else if (k === 'p') onToolChange('probe');
       else if (k === 'x') onToolChange('delete');
+      else if (k === 'm') setDetachMoveMode((d) => !d);
       else if (k === 'f') fitView();
       else if (k === 'r' && !e.ctrlKey && !e.metaKey) {
         if (selectedIds.size === 1) {
@@ -343,14 +380,28 @@ export function SchematicCanvas({
     const canvas = activeCanvasRef.current;
     if (!canvas) return;
     canvas.setPointerCapture(e.pointerId);
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Multi-touch pinch-to-zoom & pan on mobile/tablet touchscreens
+    if (activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      pinchZoomRef.current = { dist, mid };
+      interactionRef.current.dragState = null;
+      interactionRef.current.marqueeStart = null;
+      interactionRef.current.marqueeRect = null;
+      return;
+    }
+
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const world = screenToWorld(sx, sy, vpRef.current);
     const snapped = snapPoint(world);
 
-    // Middle-mouse / Alt / Space / Pan tool
-    if (e.button === 1 || e.button === 2 || e.altKey && tool !== 'select' || tool === 'pan' || interactionRef.current.spaceHeld) {
+    // Middle-mouse / Right-drag / Space / Pan tool
+    if (e.button === 1 || e.button === 2 || tool === 'pan' || interactionRef.current.spaceHeld) {
       interactionRef.current.panning = true;
       interactionRef.current.panStart = { x: e.clientX, y: e.clientY };
       return;
@@ -376,6 +427,16 @@ export function SchematicCanvas({
     const hit = hitTestSchematic(world.x, world.y, doc, compiled);
 
     if (tool === 'wire') {
+      if (hit?.kind === 'wireVertex') {
+        interactionRef.current.dragState = {
+          kind: 'wireVertex',
+          wireId: hit.wireId,
+          vertexIdx: hit.vertexIdx,
+          origDoc: structuredClone(doc),
+          moved: false
+        };
+        return;
+      }
       const startPt = hit?.kind === 'pin' ? hit.pos : snapped;
       if (!interactionRef.current.wireStart) {
         interactionRef.current.wireStart = startPt;
@@ -414,30 +475,71 @@ export function SchematicCanvas({
     }
 
     // Select / Interact mode
+    if (hit?.kind === 'wireVertex') {
+      onSelectIds(new Set([hit.wireId]));
+      interactionRef.current.dragState = {
+        kind: 'wireVertex',
+        wireId: hit.wireId,
+        vertexIdx: hit.vertexIdx,
+        origDoc: structuredClone(doc),
+        moved: false
+      };
+      return;
+    }
+
     if (hit?.kind === 'component') {
       const comp = doc.components.find((c) => c.id === hit.id);
       if (comp) {
-        if (e.altKey) {
-          onAddProbe('power', comp.id);
-        } else if (comp.type === 'spst' || comp.type === 'spdt' || comp.type === 'dpdt' || comp.type === 'logicInput') {
-          onToggleLiveSwitch(comp.id);
-        } else if (comp.type === 'pushbutton') {
-          onSetLiveParam(comp.id, 'pressed', 1);
+        if (e.shiftKey) {
+          const nextSel = new Set(selectedIds);
+          if (nextSel.has(comp.id)) nextSel.delete(comp.id);
+          else nextSel.add(comp.id);
+          onSelectIds(nextSel);
+          return;
         }
-        onSelectIds(new Set([comp.id]));
-        interactionRef.current.draggingCompId = comp.id;
+
+        const alreadySelected = selectedIds.has(comp.id);
+        const dragSet = alreadySelected && selectedIds.size > 0 ? selectedIds : new Set([comp.id]);
+        if (!alreadySelected) onSelectIds(dragSet);
+
+        const dragComps = new Set<string>();
+        const dragWires = new Set<string>();
+        for (const id of dragSet) {
+          if (doc.components.some((c) => c.id === id)) dragComps.add(id);
+          else if (doc.wires.some((w) => w.id === id)) dragWires.add(id);
+        }
+
+        const isSwitch = comp.type === 'spst' || comp.type === 'spdt' || comp.type === 'dpdt' || comp.type === 'logicInput';
+        if (comp.type === 'pushbutton') onSetLiveParam(comp.id, 'pressed', 1);
+
+        interactionRef.current.dragState = {
+          kind: 'components',
+          startWorld: world,
+          origDoc: structuredClone(doc),
+          compIds: dragComps,
+          wireIds: dragWires,
+          detach: e.altKey || detachMoveMode,
+          moved: false,
+          toggleOnReleaseCompId: isSwitch && dragComps.size === 1 && !e.altKey ? comp.id : null
+        };
       }
     } else if (hit?.kind === 'wire') {
       onSelectIds(new Set([hit.id]));
+      interactionRef.current.dragState = {
+        kind: 'wireSegment',
+        wireId: hit.id,
+        segIdx: hit.segIdx,
+        origDoc: structuredClone(doc),
+        moved: false
+      };
       if (compiled && hit.nodeId > 0) {
         interactionRef.current.probeDragStartNode = compiled.nodeNames[hit.nodeId] ?? null;
       }
     } else if (hit?.kind === 'pin') {
-      // Quick-start wire from pin!
       interactionRef.current.wireStart = hit.pos;
       interactionRef.current.wirePreview = [hit.pos, hit.pos];
     } else {
-      onSelectIds(new Set());
+      if (!e.shiftKey) onSelectIds(new Set());
       interactionRef.current.marqueeStart = world;
       interactionRef.current.marqueeRect = { x: world.x, y: world.y, w: 0, h: 0 };
     }
@@ -446,6 +548,29 @@ export function SchematicCanvas({
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current;
     if (!canvas) return;
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (activePointersRef.current.size === 2 && pinchZoomRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const newDist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const newMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      const rect = canvas.getBoundingClientRect();
+      const factor = newDist / pinchZoomRef.current.dist;
+      const oldZoom = vpRef.current.zoom;
+      const newZoom = Math.max(0.32, Math.min(2.8, oldZoom * factor));
+      const sx = newMid.x - rect.left;
+      const sy = newMid.y - rect.top;
+      vpRef.current.panX = sx - ((sx - vpRef.current.panX) / oldZoom) * newZoom + (newMid.x - pinchZoomRef.current.mid.x);
+      vpRef.current.panY = sy - ((sy - vpRef.current.panY) / oldZoom) * newZoom + (newMid.y - pinchZoomRef.current.mid.y);
+      vpRef.current.zoom = newZoom;
+      pinchZoomRef.current = { dist: newDist, mid: newMid };
+      setZoomPct(Math.round(newZoom * 100));
+      interactionRef.current.gridDirty = true;
+      return;
+    }
+
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -470,9 +595,34 @@ export function SchematicCanvas({
       return;
     }
 
-    if (interactionRef.current.draggingCompId) {
-      const next = moveComponentPreservingWires(doc, interactionRef.current.draggingCompId, world.x, world.y);
-      if (next !== doc) onChangeDoc(next, false);
+    const ds = interactionRef.current.dragState;
+    if (ds) {
+      if (ds.kind === 'components') {
+        const dx = world.x - ds.startWorld.x;
+        const dy = world.y - ds.startWorld.y;
+        if (Math.hypot(dx, dy) >= 5) ds.moved = true;
+        if (ds.moved) {
+          const next = moveSelectionPreservingWires(ds.origDoc, ds.compIds, dx, dy, {
+            detach: ds.detach || e.altKey,
+            extraWireIds: ds.wireIds
+          });
+          if (next !== ds.origDoc) onChangeDoc(next, false);
+        }
+      } else if (ds.kind === 'wireVertex') {
+        ds.moved = true;
+        const origWire = ds.origDoc.wires.find((w) => w.id === ds.wireId);
+        if (origWire) {
+          const { doc: next } = dragWirePinchFromSnapshot(ds.origDoc, origWire, ds.vertexIdx, world);
+          onChangeDoc(next, false);
+        }
+      } else if (ds.kind === 'wireSegment') {
+        ds.moved = true;
+        const origWire = ds.origDoc.wires.find((w) => w.id === ds.wireId);
+        if (origWire) {
+          const next = dragWireSegmentFromSnapshot(ds.origDoc, origWire, ds.segIdx, world);
+          onChangeDoc(next, false);
+        }
+      }
       return;
     }
 
@@ -495,6 +645,8 @@ export function SchematicCanvas({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current;
     if (canvas?.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) pinchZoomRef.current = null;
 
     // Release momentary pushbuttons
     for (const c of doc.components) {
@@ -508,10 +660,17 @@ export function SchematicCanvas({
       return;
     }
 
-    if (interactionRef.current.draggingCompId) {
-      interactionRef.current.draggingCompId = null;
-      onChangeDoc(doc, true);
-      return;
+    const ds = interactionRef.current.dragState;
+    if (ds) {
+      interactionRef.current.dragState = null;
+      if (ds.moved) {
+        onChangeDoc(doc, true);
+        return;
+      }
+      if (ds.kind === 'components' && ds.toggleOnReleaseCompId) {
+        onToggleLiveSwitch(ds.toggleOnReleaseCompId);
+        return;
+      }
     }
 
     // Complete pin-started wire drag
@@ -547,13 +706,35 @@ export function SchematicCanvas({
 
     if (interactionRef.current.marqueeRect) {
       const r = interactionRef.current.marqueeRect;
-      const sel = new Set<string>();
-      for (const c of doc.components) {
-        if (c.x >= r.x && c.x <= r.x + r.w && c.y >= r.y && c.y <= r.y + r.h) sel.add(c.id);
+      if (r.w > 4 || r.h > 4) {
+        const sel = new Set<string>(e.shiftKey ? selectedIds : []);
+        for (const c of doc.components) {
+          if (c.x >= r.x && c.x <= r.x + r.w && c.y >= r.y && c.y <= r.y + r.h) sel.add(c.id);
+        }
+        for (const w of doc.wires) {
+          if (w.points.some((p) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h)) sel.add(w.id);
+        }
+        onSelectIds(sel);
       }
-      onSelectIds(sel);
       interactionRef.current.marqueeStart = null;
       interactionRef.current.marqueeRect = null;
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
+    const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+    if (hit?.kind === 'wireVertex') {
+      const { doc: next } = pinchWireAtPoint(doc, hit.wireId, hit.vertexIdx - 1, hit.pos);
+      onChangeDoc(next, true);
+      onSelectIds(new Set([hit.wireId]));
+    } else if (hit?.kind === 'wire') {
+      const { doc: next } = pinchWireAtPoint(doc, hit.id, hit.segIdx, world);
+      onChangeDoc(next, true);
+      onSelectIds(new Set([hit.id]));
     }
   };
 
@@ -589,6 +770,8 @@ export function SchematicCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       />
@@ -611,6 +794,9 @@ export function SchematicCanvas({
           <button type="button" className="btn" aria-pressed={colorblindSafe} onClick={() => setColorblindSafe((v) => !v)} title="Blue/Orange colorblind LUT">
             CB
           </button>
+          <button type="button" className="btn" aria-pressed={detachMoveMode} onClick={() => setDetachMoveMode((d) => !d)} title="Detach & Move without rubber-banding wires (M or Alt+Drag)">
+            Detach (M)
+          </button>
         </div>
 
         <div className="canvas-hud-banner">
@@ -621,9 +807,22 @@ export function SchematicCanvas({
 
       {/* Bottom HUD */}
       <div className="canvas-hud-bottom">
-        {interactiveComps.length > 0 ? (
-          <div className="quick-controls-strip" aria-label="Pinned Live Bench Controls">
-            {interactiveComps.slice(0, 6).map((c) => {
+        <div className="quick-controls-strip" aria-label="Pinned Live Bench Controls">
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11 }} title="Adjust simulation time speed relative to real time">
+            <span className="mono">Speed</span>
+            <input
+              type="range"
+              min={-5}
+              max={0}
+              step={0.1}
+              style={{ width: 68 }}
+              value={Math.log10(Math.max(1e-5, simRate))}
+              onChange={(e) => onSimRateChange(Math.pow(10, Number(e.target.value)))}
+            />
+            <span className="mono">{formatSiValue(simRate, 's/s', 2)}</span>
+          </label>
+
+          {interactiveComps.slice(0, 6).map((c) => {
               if (c.type === 'spst' || c.type === 'spdt' || c.type === 'logicInput') {
                 const active = Number(c.params.closed ?? c.params.position ?? c.params.state ?? 0) === 1;
                 return (
@@ -696,12 +895,7 @@ export function SchematicCanvas({
               }
               return null;
             })}
-          </div>
-        ) : (
-          <div className="canvas-hint-chip">
-            Press <kbd className="rail-hotkey">/</kbd> to quick-place parts · Drag pin to wire
-          </div>
-        )}
+        </div>
 
         <div className="zoom-cluster">
           <button

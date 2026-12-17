@@ -28,15 +28,15 @@ export class SimStore {
   audioSamples: Float64Array = new Float64Array(4096);
   audioWritePtr = 0;
 
-  /** 4-channel oscilloscope circular buffers (2048 samples/ch) */
-  readonly scopeSize = 2048;
+  /** 4-channel oscilloscope circular buffers (8192 samples/ch for deep horizontal zoom) */
+  readonly scopeSize = 8192;
   scopeWritePtr = 0;
   scopeSampleDt = 5e-5;
   scopeChannels: [Float64Array, Float64Array, Float64Array, Float64Array] = [
-    new Float64Array(2048),
-    new Float64Array(2048),
-    new Float64Array(2048),
-    new Float64Array(2048)
+    new Float64Array(8192),
+    new Float64Array(8192),
+    new Float64Array(8192),
+    new Float64Array(8192)
   ];
   scopeChannelActive: [boolean, boolean, boolean, boolean] = [false, false, false, false];
   scopeChannelLabels: [string, string, string, string] = ['CH1', 'CH2', 'CH3', 'CH4'];

@@ -26,27 +26,27 @@ export function ReferenceDialog({ open, onClose }: ReferenceDialogProps) {
       closedby="any"
       onCancel={onClose}
       onPointerDown={handleBackdropPointerDown}
-      className="modal-dialog"
-      style={{ maxWidth: 680, width: '92vw', padding: 0 }}
+      className="ref-dialog"
+      style={{ maxWidth: 680, width: 'calc(100vw - 24px)' }}
     >
       <div className="dialog-card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, maxHeight: '82dvh', overflowY: 'auto' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <strong style={{ fontSize: 15 }}>CircLab Sim — Keyboard Shortcuts &amp; Lab Reference</strong>
-          <button type="button" className="btn-ghost" onClick={onClose}>✕</button>
+          <button type="button" className="btn btn-icon" onClick={onClose} aria-label="Close">✕</button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, fontSize: 12.5 }}>
+        <div className="ref-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, fontSize: 12.5 }}>
           <section className="card">
             <h4 className="card-title" style={{ marginBottom: 6 }}>Placement &amp; Canvas Hotkeys</h4>
             <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.65 }}>
-              <li><code>W</code> — Wire Tool (click pins / junctions)</li>
+              <li><code>W</code> — Wire Tool (double-click wire to pinch vertex)</li>
               <li><code>R</code> / <code>C</code> / <code>L</code> — Resistor / Capacitor / Inductor</li>
               <li><code>D</code> / <code>Q</code> / <code>A</code> — Diode / NPN BJT / Op-Amp</li>
               <li><code>V</code> / <code>G</code> — DC Voltage Source / Ground (0V)</li>
-              <li><code>Space</code> — Run / Pause Live Simulation</li>
+              <li><code>M</code> / <code>Alt+Drag</code> — Detach &amp; Move without rubber-banding</li>
+              <li><code>Space</code> — Pan Canvas (or flip wire elbow)</li>
               <li><code>Ctrl+Z</code> / <code>Ctrl+Y</code> — Undo / Redo</li>
               <li><code>Delete</code> / <code>Backspace</code> — Delete Selected</li>
-              <li><code>Esc</code> — Return to Select Tool</li>
             </ul>
           </section>
 
@@ -58,7 +58,7 @@ export function ReferenceDialog({ open, onClose }: ReferenceDialogProps) {
               <li><code>.ac dec 40 1Meg 100Meg</code> — AC / Smith sweep</li>
               <li><strong>1-Port RF:</strong> Place 1 <code>rfPort</code> (Z0, Γ, VSWR, RL)</li>
               <li><strong>2-Port RF:</strong> Place Port 1 &amp; Port 2 (S11, S21, S12, S22)</li>
-              <li><strong>Adjoint Noise:</strong> Uses $Y^T$ sensitivity across all resistors &amp; BJTs</li>
+              <li><strong>Adjoint Noise:</strong> Uses <code>Y<sup>T</sup></code> sensitivity across all resistors &amp; BJTs</li>
             </ul>
           </section>
         </div>

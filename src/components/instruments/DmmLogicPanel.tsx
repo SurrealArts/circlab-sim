@@ -14,10 +14,18 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
   const [subTab, setSubTab] = useState<'dmm' | 'logic'>('dmm');
   const [trigEdge, setTrigEdge] = useState<'free' | 'rising' | 'falling'>('free');
   const [trigCh, setTrigCh] = useState<number>(0);
+  const [logicWin, setLogicWin] = useState<number>(256);
   const [nodeA, setNodeA] = useState<string>(store.nodeNames[1] ?? 'GND');
   const [nodeB, setNodeB] = useState<string>('GND');
+  const [dmmCompId, setDmmCompId] = useState<string>(selectedCompId ?? '');
   const [dmmVal, setDmmVal] = useState({ vDiff: 0, compI: 0, compP: 0 });
   const logicCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (selectedCompId) setDmmCompId(selectedCompId);
+  }, [selectedCompId]);
+
+  const activeCompId = dmmCompId || selectedCompId || doc.components.find((c) => c.type !== 'ground')?.id || '';
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -27,12 +35,12 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
       const vb = ib >= 0 ? (store.nodeVoltages[ib] ?? 0) : 0;
       setDmmVal({
         vDiff: va - vb,
-        compI: selectedCompId ? (store.componentCurrents.get(selectedCompId) ?? 0) : 0,
-        compP: selectedCompId ? (store.componentPowers.get(selectedCompId) ?? 0) : 0
+        compI: activeCompId ? (store.componentCurrents.get(activeCompId) ?? 0) : 0,
+        compP: activeCompId ? (store.componentPowers.get(activeCompId) ?? 0) : 0
       });
     }, 85);
     return () => clearInterval(id);
-  }, [store, nodeA, nodeB, selectedCompId]);
+  }, [store, nodeA, nodeB, activeCompId]);
 
   useEffect(() => {
     if (subTab !== 'logic') return;
@@ -58,7 +66,7 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
           const chCount = Math.min(8, Math.max(1, store.nodeNames.length - 1));
           const busStripH = 18;
           const rowH = (h - busStripH) / chCount;
-          const samples = Math.min(256, Math.max(8, store.logicSampleCount || 256));
+          const samples = Math.min(logicWin, Math.max(8, store.logicSampleCount || logicWin));
           const ptr = store.logicWritePtr;
           const N = store.logicSize;
           const plotLeft = 58;
@@ -138,14 +146,14 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [subTab, store, trigEdge, trigCh]);
+  }, [subTab, store, trigEdge, trigCh, logicWin]);
 
-  const selComp = doc.components.find((c) => c.id === selectedCompId);
+  const measurableComps = doc.components.filter((c) => c.type !== 'ground' && c.type !== 'noConnect');
 
   return (
     <div className="dock-body" style={{ gridTemplateColumns: '1fr' }}>
       <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-        <div style={{ display: 'flex', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--border-subtle)' }}>
+        <div style={{ display: 'flex', gap: 6, padding: '6px 10px', borderBottom: '1px solid var(--border-subtle)', flexWrap: 'wrap', alignItems: 'center' }}>
           <button type="button" className="btn" aria-pressed={subTab === 'dmm'} onClick={() => setSubTab('dmm')}>
             Digital Multimeter (DMM)
           </button>
@@ -153,14 +161,25 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
             8-Ch Logic Analyzer
           </button>
           {subTab === 'logic' && (
-            <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', fontSize: 11 }}>
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', fontSize: 11, flexWrap: 'wrap' }}>
+              <span>Horiz:</span>
+              <input
+                type="range"
+                min={64}
+                max={1024}
+                step={32}
+                value={logicWin}
+                onChange={(e) => setLogicWin(Number(e.target.value))}
+                style={{ width: 84 }}
+                title="Logic Analyzer horizontal sample window"
+              />
               <span>Trigger:</span>
-              <select className="text-input" value={trigEdge} onChange={(e) => setTrigEdge(e.target.value as 'free' | 'rising' | 'falling')}>
+              <select className="text-input" style={{ width: 'auto' }} value={trigEdge} onChange={(e) => setTrigEdge(e.target.value as 'free' | 'rising' | 'falling')}>
                 <option value="free">Free Run</option>
                 <option value="rising">Rising ↑</option>
                 <option value="falling">Falling ↓</option>
               </select>
-              <select className="text-input" value={trigCh} onChange={(e) => setTrigCh(Number(e.target.value))}>
+              <select className="text-input" style={{ width: 'auto' }} value={trigCh} onChange={(e) => setTrigCh(Number(e.target.value))}>
                 {Array.from({ length: 8 }, (_, i) => (
                   <option key={i} value={i}>D{i} ({store.nodeNames[i + 1] ?? `D${i}`})</option>
                 ))}
@@ -170,13 +189,13 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
         </div>
 
         {subTab === 'dmm' ? (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, padding: 12, alignItems: 'center' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, padding: 12, alignItems: 'center' }}>
             <div className="card card-accent">
               <div className="card-header">
                 <h4 className="card-title">Voltmeter V(A − B)</h4>
                 <span className="badge badge-ok">True RMS / DC</span>
               </div>
-              <div className="mono" style={{ fontSize: 26, fontWeight: 700, color: 'var(--accent)', marginBottom: 8 }}>
+              <div className="mono" style={{ fontSize: 24, fontWeight: 700, color: 'var(--accent)', marginBottom: 8 }}>
                 {formatSiValue(dmmVal.vDiff, 'V', 4)}
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
@@ -192,7 +211,11 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
             <div className="card">
               <div className="card-header">
                 <h4 className="card-title">Branch Ammeter &amp; Wattmeter</h4>
-                <span className="mono">{selComp ? selComp.refDes : 'Select part'}</span>
+                <select className="text-input" style={{ width: 'auto', minWidth: 90, padding: '2px 6px' }} value={activeCompId} onChange={(e) => setDmmCompId(e.target.value)}>
+                  {measurableComps.map((c) => (
+                    <option key={c.id} value={c.id}>{c.refDes} ({c.type})</option>
+                  ))}
+                </select>
               </div>
               <div className="mono" style={{ fontSize: 20, fontWeight: 700, color: 'var(--wire-pos)' }}>
                 I = {formatSiValue(dmmVal.compI, 'A', 4)}

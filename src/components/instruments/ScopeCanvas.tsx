@@ -11,6 +11,7 @@ interface ScopeCanvasProps {
 export function ScopeCanvas({ store, externalTran }: ScopeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [vPerDiv, setVPerDiv] = useState(2.0);
+  const [winSamples, setWinSamples] = useState(512);
   const [triggerCh, setTriggerCh] = useState(0);
   const [triggerLevel, setTriggerLevel] = useState(1.0);
   const [triggerEdge, setTriggerEdge] = useState<'rising' | 'falling' | 'free'>('rising');
@@ -18,12 +19,20 @@ export function ScopeCanvas({ store, externalTran }: ScopeCanvasProps) {
   const [xyMode, setXyMode] = useState(false);
   const [cursor1, setCursor1] = useState(0.25);
   const [cursor2, setCursor2] = useState(0.75);
+  const [, setThemeTick] = useState(0);
   const [stats, setStats] = useState<{ vpp: number; vrms: number; dt: number; dv: number }>({
     vpp: 0,
     vrms: 0,
     dt: 0,
     dv: 0
   });
+
+  useEffect(() => {
+    const obs = new MutationObserver(() => setThemeTick((n) => n + 1));
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => obs.disconnect();
+  }, []);
 
   useEffect(() => {
     let raf = 0;
@@ -109,7 +118,7 @@ export function ScopeCanvas({ store, externalTran }: ScopeCanvasProps) {
             // Live triggered ring buffer
             const N = store.scopeSize;
             const ptr = store.scopeWritePtr;
-            const win = 512;
+            const win = Math.min(N - 4, Math.max(32, winSamples));
             let trigIdx = (ptr - win + N) % N;
             let subShift = 0;
 
@@ -207,20 +216,45 @@ export function ScopeCanvas({ store, externalTran }: ScopeCanvasProps) {
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [store, externalTran, vPerDiv, triggerCh, triggerLevel, triggerEdge, acCoupled, xyMode, cursor1, cursor2]);
+  }, [store, externalTran, vPerDiv, winSamples, triggerCh, triggerLevel, triggerEdge, acCoupled, xyMode, cursor1, cursor2]);
+
+  const timePerDiv = (winSamples * store.scopeSampleDt) / 10;
 
   return (
     <div className="dock-body">
       <div className="dock-canvas-wrap">
-        <canvas ref={canvasRef} className="canvas-layer" />
+        <canvas
+          ref={canvasRef}
+          className="canvas-layer"
+          onWheel={(e) => {
+            e.preventDefault();
+            const factor = e.deltaY > 0 ? 1.25 : 0.8;
+            setWinSamples((prev) => Math.max(64, Math.min(4096, Math.round(prev * factor))));
+          }}
+        />
       </div>
-      <div className="dock-controls">
-        <div className="field-group" style={{ marginBottom: 4 }}>
+      <div className="dock-controls" style={{ gap: 5, padding: '6px 8px' }}>
+        <div className="field-group" style={{ marginBottom: 0 }}>
           <div className="field-label">
-            <span>Vertical Scale</span>
+            <span>Vert Scale</span>
             <span className="mono">{vPerDiv} V/div</span>
           </div>
           <input type="range" min={0.1} max={20} step={0.1} value={vPerDiv} onChange={(e) => setVPerDiv(Number(e.target.value))} />
+        </div>
+
+        <div className="field-group" style={{ marginBottom: 0 }}>
+          <div className="field-label">
+            <span>Horiz Sweep</span>
+            <span className="mono">{formatSiValue(timePerDiv, 's', 2)}/div</span>
+          </div>
+          <input
+            type="range"
+            min={Math.log2(64)}
+            max={Math.log2(4096)}
+            step={0.1}
+            value={Math.log2(winSamples)}
+            onChange={(e) => setWinSamples(Math.round(Math.pow(2, Number(e.target.value))))}
+          />
         </div>
 
         <div style={{ display: 'flex', gap: 4 }}>
@@ -234,24 +268,24 @@ export function ScopeCanvas({ store, externalTran }: ScopeCanvasProps) {
           </select>
         </div>
 
-        <div className="field-group" style={{ marginBottom: 2 }}>
+        <div className="field-group" style={{ marginBottom: 0 }}>
           <div className="field-label">
-            <span>Trigger Level</span>
-            <span className="mono">{triggerLevel.toFixed(2)} V</span>
+            <span>Trig Level</span>
+            <span className="mono">{triggerLevel.toFixed(1)} V</span>
           </div>
-          <input type="range" min={-12} max={12} step={0.1} value={triggerLevel} onChange={(e) => setTriggerLevel(Number(e.target.value))} />
+          <input type="range" min={-12} max={12} step={0.2} value={triggerLevel} onChange={(e) => setTriggerLevel(Number(e.target.value))} />
         </div>
 
         <div style={{ display: 'flex', gap: 4 }}>
-          <button type="button" className="btn" style={{ flex: 1, minBlockSize: 24, fontSize: 11 }} aria-pressed={acCoupled} onClick={() => setAcCoupled((v) => !v)}>
+          <button type="button" className="btn" style={{ flex: 1, minBlockSize: 22, fontSize: 11 }} aria-pressed={acCoupled} onClick={() => setAcCoupled((v) => !v)}>
             {acCoupled ? 'AC' : 'DC'}
           </button>
-          <button type="button" className="btn" style={{ flex: 1, minBlockSize: 24, fontSize: 11 }} aria-pressed={xyMode} onClick={() => setXyMode((v) => !v)}>
+          <button type="button" className="btn" style={{ flex: 1, minBlockSize: 22, fontSize: 11 }} aria-pressed={xyMode} onClick={() => setXyMode((v) => !v)}>
             X-Y
           </button>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, fontSize: 11 }} className="mono">
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2, fontSize: 10.5 }} className="mono">
           <span>Vpp: {formatSiValue(stats.vpp, 'V', 3)}</span>
           <span>Vrms: {formatSiValue(stats.vrms, 'V', 3)}</span>
           <span>Δt: {formatSiValue(stats.dt, 's', 3)}</span>

@@ -85,12 +85,12 @@ export function ImportExportDialog({
       closedby="any"
       onCancel={onClose}
       onPointerDown={handleBackdropPointerDown}
-      className="modal-dialog"
-      style={{ maxWidth: 620, width: '92vw', padding: 0 }}
+      className="ref-dialog"
+      style={{ maxWidth: 620, width: 'calc(100vw - 24px)' }}
     >
       <div className="dialog-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button type="button" className="btn" aria-pressed={tab === 'import'} onClick={() => setTab('import')}>
               Import Netlist / Falstad / JSON
             </button>
@@ -98,31 +98,31 @@ export function ImportExportDialog({
               Export Lab Artifacts
             </button>
           </div>
-          <button type="button" className="btn-ghost" onClick={onClose}>✕</button>
+          <button type="button" className="btn btn-icon" onClick={onClose} aria-label="Close">✕</button>
         </div>
 
         {tab === 'import' ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
-              <label>
-                Format:{' '}
-                <select className="text-input" value={importKind} onChange={(e) => setImportKind(e.target.value as typeof importKind)}>
-                  <option value="auto">Auto-detect (JSON / SPICE .cir / Falstad)</option>
-                  <option value="json">CircLab JSON</option>
-                  <option value="spice">SPICE Netlist (.cir / .sp)</option>
-                  <option value="falstad">Falstad Text Export ($ 1 ...)</option>
-                </select>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
+              <select className="text-input" style={{ flex: 1, minWidth: 190 }} value={importKind} onChange={(e) => setImportKind(e.target.value as typeof importKind)}>
+                <option value="auto">Auto-detect (JSON / SPICE .cir / Falstad)</option>
+                <option value="json">CircLab JSON</option>
+                <option value="spice">SPICE Netlist (.cir / .sp)</option>
+                <option value="falstad">Falstad Text Export ($ 1 ...)</option>
+              </select>
+              <label className="btn" style={{ whiteSpace: 'nowrap' }}>
+                Choose File…
+                <input
+                  type="file"
+                  accept=".json,.cir,.sp,.spice,.txt"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    void file.text().then((t) => setRawText(t));
+                  }}
+                />
               </label>
-              <input
-                type="file"
-                accept=".json,.cir,.sp,.spice,.txt"
-                style={{ fontSize: 11.5 }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  void file.text().then((t) => setRawText(t));
-                }}
-              />
             </div>
             <textarea
               className="text-input mono"

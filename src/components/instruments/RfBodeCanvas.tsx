@@ -20,6 +20,15 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
   const [sParamMask, setSParamMask] = useState({ s11: true, s21: true, s12: false, s22: false });
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  const [stageCountRender, setStageCountRender] = useState(0);
+  void stageCountRender;
+  useEffect(() => {
+    const obs = new MutationObserver(() => setStageCountRender((n) => n + 1));
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => obs.disconnect();
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -360,50 +369,95 @@ function drawSParamPlot(
   hoverIdx: number,
   theme: ReturnType<typeof readCanvasTheme>
 ) {
-  if (!ac.rf2Port) {
-    drawEmpty(ctx, w, h, theme, 'Add 2 RF Port components (Port 1 & Port 2) for 2-Port S11–S22');
-    return;
-  }
-  const s = ac.rf2Port;
   const padL = 44;
   const padR = 14;
   const padT = 14;
-  const padB = 20;
+  const padB = 22;
   const pw = w - padL - padR;
   const ph = h - padT - padB;
   const fMin = Math.log10(ac.freqs[0]);
   const fSpan = Math.max(0.1, Math.log10(ac.freqs[ac.freqs.length - 1]) - fMin);
 
-  const series: Array<[boolean, Float64Array, Float64Array, string]> = [
-    [mask.s11, s.s11Re, s.s11Im, theme.chColors[0]],
-    [mask.s21, s.s21Re, s.s21Im, theme.chColors[1]],
-    [mask.s12, s.s12Re, s.s12Im, theme.chColors[2]],
-    [mask.s22, s.s22Re, s.s22Im, theme.chColors[3]]
-  ];
+  ctx.strokeStyle = theme.gridLine;
+  ctx.beginPath();
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (i / 4) * ph;
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+  }
+  ctx.stroke();
 
-  for (const [on, rr, ii, col] of series) {
-    if (!on) continue;
-    ctx.strokeStyle = col;
+  if (ac.rf2Port) {
+    const s = ac.rf2Port;
+    const series: Array<[boolean, Float64Array, Float64Array, string]> = [
+      [mask.s11, s.s11Re, s.s11Im, theme.chColors[0]],
+      [mask.s21, s.s21Re, s.s21Im, theme.chColors[1]],
+      [mask.s12, s.s12Re, s.s12Im, theme.chColors[2]],
+      [mask.s22, s.s22Re, s.s22Im, theme.chColors[3]]
+    ];
+    for (const [on, rr, ii, col] of series) {
+      if (!on) continue;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let k = 0; k < ac.freqs.length; k++) {
+        const db = 20 * Math.log10(Math.max(1e-6, Math.hypot(rr[k], ii[k])));
+        const x = padL + ((Math.log10(ac.freqs[k]) - fMin) / fSpan) * pw;
+        const y = padT + ((5 - Math.max(-60, Math.min(5, db))) / 65) * ph;
+        if (k === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  } else if (ac.rf1Port) {
+    const p = ac.rf1Port;
+    ctx.strokeStyle = theme.chColors[0];
     ctx.lineWidth = 2;
     ctx.beginPath();
     for (let k = 0; k < ac.freqs.length; k++) {
-      const db = 20 * Math.log10(Math.max(1e-6, Math.hypot(rr[k], ii[k])));
+      const db = -p.returnLossDb[k];
       const x = padL + ((Math.log10(ac.freqs[k]) - fMin) / fSpan) * pw;
       const y = padT + ((5 - Math.max(-60, Math.min(5, db))) / 65) * ph;
       if (k === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
+  } else {
+    drawEmpty(ctx, w, h, theme, 'Add 1 or 2 RF Port components to measure S-Parameters');
+    return;
   }
+
+  ctx.fillStyle = theme.textSecondary;
+  ctx.font = '500 10px monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText('+5 dB', padL - 4, padT + 8);
+  ctx.fillText('-60 dB', padL - 4, h - padB);
+  ctx.textAlign = 'center';
+  ctx.fillText(formatSiValue(ac.freqs[0], 'Hz', 2), padL, h - 6);
+  ctx.fillText(formatSiValue(ac.freqs[ac.freqs.length - 1], 'Hz', 2), w - padR - 18, h - 6);
   void hoverIdx;
 }
 
 function drawNyquist(ctx: CanvasRenderingContext2D, w: number, h: number, ac: AcResult, theme: ReturnType<typeof readCanvasTheme>) {
-  const cx = w / 2;
-  const cy = h / 2;
-  let maxA = 1;
-  for (let i = 0; i < ac.re.length; i++) maxA = Math.max(maxA, Math.abs(ac.re[i]), Math.abs(ac.im[i]));
-  const scale = (Math.min(w, h) * 0.4) / maxA;
+  let minRe = -1.2;
+  let maxRe = 1.2;
+  let minIm = -1.0;
+  let maxIm = 1.0;
+  for (let i = 0; i < ac.re.length; i++) {
+    minRe = Math.min(minRe, ac.re[i]);
+    maxRe = Math.max(maxRe, ac.re[i]);
+    minIm = Math.min(minIm, ac.im[i]);
+    maxIm = Math.max(maxIm, ac.im[i]);
+  }
+  const pad = 26;
+  const pw = Math.max(40, w - pad * 2);
+  const ph = Math.max(40, h - pad * 2);
+  const spanRe = Math.max(1e-3, maxRe - minRe) * 1.15;
+  const spanIm = Math.max(1e-3, maxIm - minIm) * 1.15;
+  const scale = Math.min(pw / spanRe, ph / spanIm);
+  const cx = pad + pw * 0.5 - ((minRe + maxRe) * 0.5) * scale;
+  const cy = pad + ph * 0.5 + ((minIm + maxIm) * 0.5) * scale;
+
   ctx.strokeStyle = theme.gridLine;
   ctx.beginPath();
   ctx.moveTo(0, cy);
@@ -412,7 +466,6 @@ function drawNyquist(ctx: CanvasRenderingContext2D, w: number, h: number, ac: Ac
   ctx.lineTo(cx, h);
   ctx.stroke();
 
-  // -1 + j0 stability marker
   ctx.fillStyle = theme.danger;
   ctx.beginPath();
   ctx.arc(cx - scale, cy, 4, 0, Math.PI * 2);
@@ -444,7 +497,7 @@ function drawNichols(ctx: CanvasRenderingContext2D, w: number, h: number, ac: Ac
 }
 
 function drawNoisePlot(ctx: CanvasRenderingContext2D, w: number, h: number, nr: NoiseResult, _hoverIdx: number, theme: ReturnType<typeof readCanvasTheme>) {
-  const padL = 50;
+  const padL = 62;
   const padR = 14;
   const padT = 14;
   const padB = 20;

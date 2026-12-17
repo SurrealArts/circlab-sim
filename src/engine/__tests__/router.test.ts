@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildManhattanPoints,
+  dragWirePinchFromSnapshot,
   findWireJunctions,
   moveComponentPreservingWires,
+  moveSelectionPreservingWires,
+  pinchWireAtPoint,
   snapToGrid
 } from '../../canvas/router';
+import { PRESET_LIBRARY } from '../../data/presets';
+import { compileTopology } from '../compiler/topology';
+import { runOpAnalysis } from '../solver/opSolver';
 import type { CircuitDocument } from '../model/types';
 
 describe('Manhattan Router & Wire-Preserving Drag', () => {
@@ -82,6 +88,48 @@ describe('Manhattan Router & Wire-Preserving Drag', () => {
         const b = w.points[i + 1];
         expect(a.x === b.x || a.y === b.y).toBe(true);
       }
+    }
+  });
+
+  it('moves multi-selected components together and preserves Preset 1 V1->GND1 abutment & VIN label', () => {
+    const preset1 = PRESET_LIBRARY[0].doc;
+    const opBefore = runOpAnalysis(compileTopology(preset1), preset1);
+    const vLedBefore = opBefore.nodeVoltagesByName.get('VLED')!;
+
+    // Drag V1 by (+32, -48) away from GND1 (directly touching V1:-) and VIN label (on V1:+)
+    const afterDragV1 = moveSelectionPreservingWires(preset1, new Set(['v1']), 32, -48);
+    const cAfter = compileTopology(afterDragV1);
+    expect(cAfter.ercDiagnostics.filter((d) => d.severity === 'error')).toHaveLength(0);
+    const opAfter = runOpAnalysis(cAfter, afterDragV1);
+    expect(Math.abs(opAfter.nodeVoltagesByName.get('VLED')! - vLedBefore)).toBeLessThan(1e-6);
+
+    // Multi-select V1 and SW1 together and shift right by 48px
+    const multi = moveSelectionPreservingWires(preset1, new Set(['v1', 'sw1']), 48, 0);
+    const cMulti = compileTopology(multi);
+    expect(cMulti.ercDiagnostics.filter((d) => d.severity === 'error')).toHaveLength(0);
+    expect(multi.components.find((c) => c.id === 'v1')!.x).toBe(preset1.components.find((c) => c.id === 'v1')!.x + 48);
+    expect(multi.components.find((c) => c.id === 'sw1')!.x).toBe(preset1.components.find((c) => c.id === 'sw1')!.x + 48);
+  });
+
+  it('supports KiCad-style double-click wire pinch & vertex drag while keeping endpoints anchored', () => {
+    const preset1 = PRESET_LIBRARY[0].doc;
+    const wire = preset1.wires[0];
+    const startPt = wire.points[0];
+    const endPt = wire.points[wire.points.length - 1];
+    const midPt = { x: (startPt.x + endPt.x) / 2, y: startPt.y };
+
+    const { doc: pinched, vertexIndex } = pinchWireAtPoint(preset1, wire.id, 0, midPt);
+    expect(vertexIndex).toBe(1);
+    const origWire = pinched.wires.find((w) => w.id === wire.id)!;
+    const { doc: dragged } = dragWirePinchFromSnapshot(pinched, origWire, 1, { x: midPt.x, y: midPt.y - 48 });
+    const dw = dragged.wires.find((w) => w.id === wire.id)!;
+    expect(dw.points[0]).toEqual(startPt);
+    expect(dw.points[dw.points.length - 1]).toEqual(endPt);
+    expect(dw.points.some((p) => p.y === midPt.y - 48)).toBe(true);
+    for (let i = 0; i + 1 < dw.points.length; i++) {
+      const a = dw.points[i];
+      const b = dw.points[i + 1];
+      expect(a.x === b.x || a.y === b.y).toBe(true);
     }
   });
 });

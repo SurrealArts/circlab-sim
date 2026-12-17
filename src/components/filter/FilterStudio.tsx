@@ -184,7 +184,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
   return (
     <div className="filter-studio-grid">
       {/* Left Control Column */}
-      <aside className="dock-controls" style={{ borderLeft: 'none', borderRight: '1px solid var(--border-subtle)', padding: '12px' }}>
+      <aside className="dock-controls filter-sidebar" style={{ borderLeft: 'none', borderRight: '1px solid var(--border-subtle)', padding: '12px', gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 13 }}>Analog Filter Studio</strong>
           <button
@@ -205,6 +205,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
         <label className="insp-field">
           <span>Approximation Family</span>
           <select
+            className="text-input"
             value={family}
             onChange={(e) => {
               const f = e.target.value as FilterFamily;
@@ -228,6 +229,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
           <label className="insp-field">
             <span>Response</span>
             <select
+              className="text-input"
               value={response}
               onChange={(e) => {
                 if (family === 'custom') setFamily('butterworth');
@@ -270,6 +272,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
           />
           <input
             type="number"
+            className="text-input"
             min={1}
             value={fcHz}
             onChange={(e) => setFcHz(Math.max(1, Number(e.target.value) || 1000))}
@@ -281,6 +284,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
             <span>Bandwidth ({formatSiValue(bwHz, 'Hz')})</span>
             <input
               type="number"
+              className="text-input"
               min={1}
               value={bwHz}
               onChange={(e) => setBwHz(Math.max(1, Number(e.target.value) || 100))}
@@ -321,7 +325,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
           <label className="insp-field">
             <span>Topology</span>
-            <select value={topology} onChange={(e) => setTopology(e.target.value as FilterTopology)}>
+            <select className="text-input" value={topology} onChange={(e) => setTopology(e.target.value as FilterTopology)}>
               <option value="sallen-key">Sallen-Key</option>
               <option value="mfb">Multiple Feedback (MFB)</option>
               <option value="khn">State Variable (KHN)</option>
@@ -333,7 +337,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
 
           <label className="insp-field">
             <span>R/C E-Series</span>
-            <select value={eSeries} onChange={(e) => setESeries(e.target.value as ESeries)}>
+            <select className="text-input" value={eSeries} onChange={(e) => setESeries(e.target.value as ESeries)}>
               <option value="exact">Exact Ideal</option>
               <option value="E12">E12 (10%)</option>
               <option value="E24">E24 (5%)</option>
@@ -345,7 +349,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
         {topology !== 'lc-ladder' && (
           <label className="insp-field">
             <span>Op-Amp Model (Finite GBW)</span>
-            <select value={opAmpIdx} onChange={(e) => setOpAmpIdx(Number(e.target.value))}>
+            <select className="text-input" value={opAmpIdx} onChange={(e) => setOpAmpIdx(Number(e.target.value))}>
               {OP_AMP_PRESETS.map((p, idx) => (
                 <option key={p.label} value={idx}>{p.label}</option>
               ))}
@@ -369,6 +373,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
             <select
+              className="text-input"
               value={auditionSource}
               onChange={(e) => setAuditionSource(e.target.value as AuditionSourceKind)}
             >
@@ -380,6 +385,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
             </select>
             <input
               type="number"
+              className="text-input"
               min={20}
               max={12000}
               value={auditionFreq}
@@ -388,24 +394,27 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
             />
           </div>
           {auditionSource === 'file' && (
-            <input
-              type="file"
-              accept="audio/*"
-              style={{ fontSize: 11 }}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file && audioRef.current) {
-                  void audioRef.current.loadAudioFile(file);
-                }
-              }}
-            />
+            <label className="btn" style={{ fontSize: 11, width: 'fit-content' }}>
+              Choose Audio File…
+              <input
+                type="file"
+                accept="audio/*"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file && audioRef.current) {
+                    void audioRef.current.loadAudioFile(file);
+                  }
+                }}
+              />
+            </label>
           )}
         </div>
 
         {/* Section summary */}
         <div style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', marginTop: 4 }}>
           <div>{model.sections.length} stage(s) • {synthesizedDoc.components.length} parts</div>
-          {model.sections.slice(0, 4).map((s, i) => (
+          {model.sections.map((s, i) => (
             <div key={i}>
               S{i + 1}: f0={formatSiValue(s.w0 / (2 * Math.PI), 'Hz')} Q={s.q.toFixed(2)}
             </div>
@@ -418,8 +427,8 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
         <section className="plot-card">
           <div className="plot-card-head">
             <span>s-Plane Poles (×) & Zeros (○) — Drag Live</span>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button className="btn-ghost" style={{ fontSize: 10, padding: '1px 6px' }} onClick={handleAddCustomBiquad}>
+            <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+              <button className="btn-ghost" style={{ fontSize: 10.5, padding: '2px 7px', whiteSpace: 'nowrap' }} onClick={handleAddCustomBiquad}>
                 + Pole Pair
               </button>
               {family === 'custom' && (

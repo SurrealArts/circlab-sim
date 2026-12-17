@@ -80,6 +80,18 @@ export function App() {
   const [mcResult, setMcResult] = useState<StepMcResult | null>(null);
   const [importExportTab, setImportExportTab] = useState<'import' | 'export' | null>(null);
   const [refOpen, setRefOpen] = useState(false);
+  const [simRate, setSimRate] = useState<number>(0.02);
+  const [isSmallViewport, setIsSmallViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 900 : false
+  );
+  const [advisoryDismissed, setAdvisoryDismissed] = useState(false);
+  const [mobileDrawer, setMobileDrawer] = useState<'none' | 'parts' | 'inspector'>('none');
+
+  useEffect(() => {
+    const onResize = () => setIsSmallViewport(window.innerWidth < 900);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const historyRef = useRef<{ past: CircuitDocument[]; future: CircuitDocument[] }>({ past: [], future: [] });
   const engineRef = useRef<LiveSimEngine | null>(null);
@@ -97,8 +109,13 @@ export function App() {
   // Reload engine when topology or parameters change
   useEffect(() => {
     engine.loadCircuit(doc, true);
+    engine.setSimRate(simRate);
     engine.store.running = running;
   }, [compiled.topologyKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    engine.setSimRate(simRate);
+  }, [simRate, engine]);
 
   useEffect(() => {
     engine.store.running = running;
@@ -229,7 +246,11 @@ export function App() {
   const triggerAnalysisSuite = useCallback(async (targetDoc: CircuitDocument) => {
     const cli = workerRef.current;
     if (!cli) return;
-    const op = runOpAnalysis(compileTopology(targetDoc), targetDoc);
+    const targetCompiled = compileTopology(targetDoc);
+    const op = runOpAnalysis(targetCompiled, targetDoc);
+    if (engine.store.nodeVoltages.length !== op.nodeVoltages.length) {
+      engine.store.resize(targetCompiled.nodeCount, targetCompiled.wireSegments.length);
+    }
     engine.store.nodeVoltages.set(op.nodeVoltages);
     const [ac, tr] = await Promise.all([
       cli.runAc(targetDoc),
@@ -305,7 +326,13 @@ export function App() {
     <div className="app-shell">
       <Toolbar
         mode={mode}
-        onModeChange={setMode}
+        onModeChange={(nextMode) => {
+          setMode(nextMode);
+          if (nextMode === 'analysis') {
+            if (instrumentTab === 'scope' || instrumentTab === 'dmm') setInstrumentTab('bode');
+            void triggerAnalysisSuite(doc);
+          }
+        }}
         running={running}
         onToggleRunning={() => setRunning((r) => !r)}
         onStepOnce={() => { setRunning(false); engine.advanceSteps(1); }}
@@ -339,27 +366,59 @@ export function App() {
         onOpenReference={() => setRefOpen(true)}
       />
 
+      {isSmallViewport && mode !== 'filter' && (
+        <div className="mobile-advisory" role="status">
+          {!advisoryDismissed ? (
+            <span>
+              <strong>Small Screen Mode:</strong> Full schematic authoring is best on a desktop screen (≥1024px). Touch pinch-zoom, live switches &amp; scopes work here.
+            </span>
+          ) : (
+            <span style={{ color: 'var(--text-secondary)' }}>Mobile Bench Drawers:</span>
+          )}
+          <div style={{ display: 'flex', gap: 4, flexShrink: 0, marginLeft: 'auto' }}>
+            <button type="button" className="btn" onClick={() => setMobileDrawer((d) => (d === 'parts' ? 'none' : 'parts'))}>
+              Parts
+            </button>
+            <button type="button" className="btn" onClick={() => setMobileDrawer((d) => (d === 'inspector' ? 'none' : 'inspector'))}>
+              Inspector
+            </button>
+            {!advisoryDismissed && (
+              <button type="button" className="btn btn-icon" onClick={() => setAdvisoryDismissed(true)} aria-label="Dismiss advisory">
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {mode === 'filter' ? (
         <FilterStudio
           workerClient={workerRef.current}
           onDropToCanvas={(nextDoc) => {
+            setPresetId('custom');
             commitDoc(nextDoc, true);
             setMode('analysis');
             setInstrumentTab('bode');
             void triggerAnalysisSuite(nextDoc);
-            setFitSignal((s) => s + 1);
+            requestAnimationFrame(() => setFitSignal((s) => s + 1));
           }}
         />
       ) : (
-        <main className={`workbench ${railCollapsed ? 'rail-collapsed' : ''}`}>
-        <ComponentRail
-          collapsed={railCollapsed}
-          onToggleCollapse={() => setRailCollapsed((c) => !c)}
-          tool={tool}
-          onSelectTool={setTool}
-          ercDiagnostics={compiled.ercDiagnostics}
-          onFocusErc={handleFocusErc}
-        />
+        <main className={`workbench ${railCollapsed ? 'rail-collapsed' : ''} ${mobileDrawer !== 'none' ? `drawer-${mobileDrawer}` : ''}`}>
+          {mobileDrawer !== 'none' && (
+            <div className="mobile-drawer-backdrop" onClick={() => setMobileDrawer('none')} />
+          )}
+          <ComponentRail
+            collapsed={railCollapsed}
+            onToggleCollapse={() => setRailCollapsed((c) => !c)}
+            tool={tool}
+            onSelectTool={(t) => {
+              setTool(t);
+              if (mobileDrawer === 'parts') setMobileDrawer('none');
+            }}
+            ercDiagnostics={compiled.ercDiagnostics}
+            onFocusErc={handleFocusErc}
+          />
 
         <div className="center-stack">
           <SchematicCanvas
@@ -376,6 +435,8 @@ export function App() {
             onAddProbe={handleAddProbe}
             showOpOverlays={showOpOverlays}
             onToggleOpOverlays={() => setShowOpOverlays((v) => !v)}
+            simRate={simRate}
+            onSimRateChange={setSimRate}
             fitSignal={fitSignal}
             focusPoint={focusPoint}
           />
@@ -402,7 +463,8 @@ export function App() {
                 tranResult={tranResult}
                 onRunDc={() => { void workerRef.current?.runDc(doc).then((r) => { if (r) setDcResult(r); }); }}
                 onRunMc={() => {
-                  const targetNet = compiled.nodeNames.find((n) => n !== 'GND') ?? 'GND';
+                  const preferred = doc.probes[0]?.targetA ?? ['VOUT', 'OUT', 'VLED', 'MATCH', 'VCAP'].find((n) => compiled.nodeNames.includes(n));
+                  const targetNet = preferred ?? compiled.nodeNames[compiled.nodeNames.length - 1] ?? 'GND';
                   void workerRef.current?.runStepMc(doc, { kind: 'montecarlo', runs: doc.analysis?.monteCarloRuns ?? 30, targetNet }).then((r) => { if (r) setMcResult(r); });
                 }}
                 onRunTran={() => { void workerRef.current?.runTran(doc).then((r) => { if (r) setTranResult(r); }); }}

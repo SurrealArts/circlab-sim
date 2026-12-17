@@ -54,7 +54,7 @@ export function SPlaneCanvas({
 
     const draw = () => {
       const rect = wrap.getBoundingClientRect();
-      if (rect.width < 10 || rect.height < 10) return;
+      if (rect.width < 60 || rect.height < 60) return;
       const dpr = window.devicePixelRatio || 1;
       canvas.width = Math.round(rect.width * dpr);
       canvas.height = Math.round(rect.height * dpr);
@@ -68,7 +68,7 @@ export function SPlaneCanvas({
       ctx.fillStyle = pal.bgCanvas;
       ctx.fillRect(0, 0, w, h);
 
-      // Compute normalized view bounds around [-2.5, 0.7] x [-2.4, 2.4]
+      // Compute normalized view bounds around [-2.2, 0.7] x [-2.2, 2.2]
       let maxNorm = 2.2;
       for (const p of model.poles) {
         maxNorm = Math.max(maxNorm, Math.abs(p.re) / wc * 1.15, Math.abs(p.im) / wc * 1.15);
@@ -82,10 +82,11 @@ export function SPlaneCanvas({
       const minIm = -maxNorm;
       const maxIm = maxNorm;
 
-      const pad = 28;
+      const pad = 24;
       const plotW = w - pad * 2;
       const plotH = h - pad * 2;
-      const scale = Math.min(plotW / (maxRe - minRe), plotH / (maxIm - minIm));
+      if (plotW < 20 || plotH < 20) return;
+      const scale = Math.max(8, Math.min(plotW / (maxRe - minRe), plotH / (maxIm - minIm)));
       const originX = pad + (-minRe) * scale + (plotW - (maxRe - minRe) * scale) * 0.5;
       const originY = h * 0.5;
 
@@ -93,12 +94,13 @@ export function SPlaneCanvas({
       const toY = (normIm: number) => originY - normIm * scale;
 
       // RHP instability shading (sigma > 0)
-      if (originX < w - pad) {
+      if (originX < w - pad * 0.5) {
         ctx.fillStyle = 'rgba(232, 85, 85, 0.11)';
         ctx.fillRect(originX, pad * 0.5, (w - pad * 0.5) - originX, h - pad);
-        ctx.fillStyle = 'rgba(232, 85, 85, 0.65)';
+        ctx.fillStyle = 'rgba(232, 85, 85, 0.78)';
         ctx.font = '10px system-ui, sans-serif';
-        ctx.fillText('RHP (Unstable)', Math.min(w - 90, originX + 6), pad * 0.5 + 14);
+        ctx.textAlign = 'left';
+        ctx.fillText('RHP (Unstable)', originX + 6, pad * 0.5 + 12);
       }
 
       // Unit circle |s| = wc
@@ -106,11 +108,11 @@ export function SPlaneCanvas({
       ctx.strokeStyle = pal.gridDot;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.arc(originX, originY, scale, 0, Math.PI * 2);
+      ctx.arc(originX, originY, Math.max(1, scale), 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
 
-      // Axes
+      // Axes & tick marks
       ctx.strokeStyle = pal.gridLine;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -122,8 +124,16 @@ export function SPlaneCanvas({
 
       ctx.fillStyle = pal.textMuted;
       ctx.font = '10px monospace';
-      ctx.fillText('jω/ωc', originX + 4, pad * 0.5 + 10);
-      ctx.fillText('σ/ωc', w - pad - 24, originY - 5);
+      ctx.textAlign = 'right';
+      ctx.fillText('jω/ωc', originX - 6, pad * 0.5 + 11);
+      ctx.fillText('σ/ωc', w - pad * 0.5 - 2, originY - 5);
+      ctx.textAlign = 'center';
+      for (const tick of [-2, -1, 1, 2]) {
+        const tx = toX(tick);
+        if (tx > pad && tx < w - pad && tick < 0) ctx.fillText(String(tick), tx, originY + 12);
+        const ty = toY(tick);
+        if (ty > pad && ty < h - pad) ctx.fillText(`${tick > 0 ? '+' : ''}${tick}j`, originX - 16, ty + 3);
+      }
 
       // Interactive jw probe point
       if (probeFreqHz !== null && probeFreqHz > 0) {

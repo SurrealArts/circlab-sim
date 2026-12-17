@@ -21,6 +21,7 @@ export class LiveSimEngine {
   private minDt = 1e-9;
   private goodSteps = 0;
   private beDamperSteps = 0;
+  private stepsPerFrame = 24;
 
   getCompiled(): CompiledCircuit | undefined {
     return this.compiled;
@@ -76,6 +77,22 @@ export class LiveSimEngine {
     this.baseDt = Math.max(1e-9, Math.min(1e-2, dt));
     this.curDt = this.baseDt;
     for (const rt of this.runtimes) rt.linearFactored = false;
+  }
+
+  /**
+   * Controls simulation time speed relative to real wall-clock time (simulated seconds per real second).
+   */
+  setSimRate(simSecPerRealSec: number): void {
+    const rate = Math.max(1e-6, Math.min(10, simSecPerRealSec));
+    const targetFrameSim = rate / 60;
+    let steps = 24;
+    if (targetFrameSim / steps < 1e-6) {
+      steps = Math.max(1, Math.min(24, Math.ceil(targetFrameSim / 2e-6)));
+    } else if (targetFrameSim / steps > 1.5e-4) {
+      steps = Math.min(64, Math.ceil(targetFrameSim / 1.5e-4));
+    }
+    this.stepsPerFrame = steps;
+    this.setTimeStep(targetFrameSim / steps);
   }
 
   toggleInteractive(compId: string): void {
@@ -134,7 +151,7 @@ export class LiveSimEngine {
   }
 
   /** Executes as many substeps as fit inside `budgetMs` (default 8ms) up to `targetSteps`. */
-  stepFrame(targetSteps = 40, budgetMs = 8): void {
+  stepFrame(targetSteps = this.stepsPerFrame, budgetMs = 8): void {
     if (!this.store.running || !this.compiled) return;
     const t0 = performance.now();
     let done = 0;

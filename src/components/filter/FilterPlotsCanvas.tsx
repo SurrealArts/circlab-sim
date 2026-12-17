@@ -64,14 +64,18 @@ export function FilterPlotsCanvas({
       if (kind === 'stepImpulse') {
         const dur = Math.max(1e-5, 4.5 / Math.max(1, model.fcHz));
         const { times, step, impulse } = evalFilterStepImpulse(model, dur, 240);
-        let yMin = 0;
-        let yMax = 1.4;
-        for (let i = 0; i < step.length; i++) {
-          yMin = Math.min(yMin, step[i]);
-          yMax = Math.max(yMax, step[i]);
-        }
         let maxImp = 1e-12;
         for (let i = 0; i < impulse.length; i++) maxImp = Math.max(maxImp, Math.abs(impulse[i]));
+        let yMin = -0.3;
+        let yMax = 1.25;
+        for (let i = 0; i < step.length; i++) {
+          const impScaled = (impulse[i] / maxImp) * 0.85;
+          yMin = Math.min(yMin, step[i], impScaled);
+          yMax = Math.max(yMax, step[i], impScaled);
+        }
+        const yPad = (yMax - yMin) * 0.08;
+        yMin -= yPad;
+        yMax += yPad;
 
         ctx.strokeStyle = pal.gridDot;
         ctx.lineWidth = 1;
@@ -122,9 +126,12 @@ export function FilterPlotsCanvas({
 
         ctx.fillStyle = pal.textMuted;
         ctx.font = '10px monospace';
-        ctx.fillText(yMax.toFixed(1), 4, padT + 9);
-        ctx.fillText(yMin.toFixed(1), 4, h - padB);
-        ctx.fillText(`0 -> ${formatSiValue(dur, 's')}`, padL, h - 6);
+        ctx.fillText(yMax.toFixed(2), 4, padT + 9);
+        ctx.fillText('0.00', 4, toY(0) + 3);
+        ctx.fillText(yMin.toFixed(2), 4, h - padB);
+        ctx.fillText(`0`, padL, h - 6);
+        ctx.fillText(formatSiValue(dur * 0.5, 's'), padL + pw * 0.5 - 14, h - 6);
+        ctx.fillText(formatSiValue(dur, 's'), w - padR - 36, h - 6);
         return;
       }
 

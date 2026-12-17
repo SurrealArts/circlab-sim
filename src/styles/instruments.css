@@ -30,6 +30,18 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  min-width: 0;
+}
+
+.dock-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.dock-tabs .tab-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .dock-body {
@@ -95,4 +107,38 @@
   background: var(--bg-surface-2);
   font-size: 11px;
   font-weight: 600;
+}
+
+.filter-sidebar {
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.insp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 900px) {
+  .filter-studio-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    overflow-y: auto;
+  }
+  .filter-plots-col {
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(4, 240px);
+  }
+  .dock-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(140px, 1fr) auto;
+    overflow-y: auto;
+  }
+  .dock-controls {
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
 }
