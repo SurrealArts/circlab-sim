@@ -6,6 +6,7 @@ import { Toolbar, type AppMode, type EditorTool, type PresetMeta } from './compo
 import { InstrumentDock, type InstrumentTab } from './components/instruments/InstrumentDock';
 import { RfBodeCanvas } from './components/instruments/RfBodeCanvas';
 import { DcFftCanvas } from './components/instruments/DcFftCanvas';
+import { FilterStudio } from './components/filter/FilterStudio';
 import type { ErcDiagnostic } from './engine/compiler/topology';
 import { compileTopology } from './engine/compiler/topology';
 import type { CircuitDocument, ComponentInstance, Point, TuneSliderDef } from './engine/model/types';
@@ -354,7 +355,19 @@ export function App() {
         onOpenReference={() => {}}
       />
 
-      <main className={`workbench ${railCollapsed ? 'rail-collapsed' : ''}`}>
+      {mode === 'filter' ? (
+        <FilterStudio
+          workerClient={workerRef.current}
+          onDropToCanvas={(nextDoc) => {
+            commitDoc(nextDoc, true);
+            setMode('analysis');
+            setInstrumentTab('bode');
+            void triggerAnalysisSuite(nextDoc);
+            setFitSignal((s) => s + 1);
+          }}
+        />
+      ) : (
+        <main className={`workbench ${railCollapsed ? 'rail-collapsed' : ''}`}>
         <ComponentRail
           collapsed={railCollapsed}
           onToggleCollapse={() => setRailCollapsed((c) => !c)}
@@ -445,7 +458,8 @@ export function App() {
           }}
           onUpdateDirectives={(directives, params) => commitDoc({ ...doc, directives, params }, false)}
         />
-      </main>
+        </main>
+      )}
     </div>
   );
 }
