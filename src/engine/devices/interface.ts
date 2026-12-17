@@ -18,6 +18,10 @@ export interface DeviceVisualState {
   logicState?: 'HI' | 'LO' | 'MID' | 'HIZ';
   operatingRegion?: string;
   psuMode?: 'CV' | 'CC' | 'OFF';
+  readingText?: string;
+  motorAngle?: number;
+  motorRpm?: number;
+  matrixValues?: number[];
 }
 
 export interface DeviceState {
@@ -44,6 +48,8 @@ export interface DeviceState {
   tlineBuf1?: Float64Array;
   tlineBuf2?: Float64Array;
   tlinePtr?: number;
+  /** Non-volatile/latching digital memory (e.g., 16x4 SRAM) */
+  mem?: Uint8Array;
   /** Digital pin output states (0 = LO, 1 = HI, -1 = HIZ) & pending transition time */
   digOut?: Int8Array;
   digPendingOut?: Int8Array;

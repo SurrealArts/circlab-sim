@@ -165,14 +165,17 @@ export const DiodeModel: DeviceModel = {
 };
 
 function getBjtParams(comp: ComponentInstance, params: Record<string, number>) {
-  const preset = BJT_PRESETS[comp.modelPreset ?? ''] ?? (comp.type === 'pnp' ? BJT_PRESETS['2N2907'] : BJT_PRESETS['2N2222']);
+  const isDarl = comp.type === 'darlingtonNpn' || comp.type === 'darlingtonPnp';
+  const isPnp = comp.type === 'pnp' || comp.type === 'darlingtonPnp';
+  const preset = BJT_PRESETS[comp.modelPreset ?? ''] ?? (isPnp ? BJT_PRESETS['2N2907'] : BJT_PRESETS['2N2222']);
   return {
-    bf: Math.max(1, getNum(comp, 'bf', preset.bf, params)),
+    bf: Math.max(1, getNum(comp, 'bf', isDarl ? 10000 : preset.bf, params)),
     br: Math.max(0.1, getNum(comp, 'br', preset.br, params)),
     is: Math.max(1e-18, getNum(comp, 'is', preset.is, params)),
     vaf: Math.max(5, getNum(comp, 'vaf', preset.vaf, params)),
     cje: Math.max(0, getNum(comp, 'cje', preset.cje, params)),
-    cjc: Math.max(0, getNum(comp, 'cjc', preset.cjc, params))
+    cjc: Math.max(0, getNum(comp, 'cjc', preset.cjc, params)),
+    nf: isDarl ? 2.0 : 1.0
   };
 }
 
@@ -182,13 +185,14 @@ function evalBjt(
   p: ReturnType<typeof getBjtParams>,
   gmin: number
 ) {
-  const vt = VT_DEFAULT;
-  const { val: ef, deriv: df } = safeExp(vbe / vt);
-  const { val: er, deriv: dr } = safeExp(vbc / vt);
+  const vtF = p.nf * VT_DEFAULT;
+  const vtR = VT_DEFAULT;
+  const { val: ef, deriv: df } = safeExp(vbe / vtF);
+  const { val: er, deriv: dr } = safeExp(vbc / vtR);
   const iF = p.is * (ef - 1);
-  const gF = (p.is / vt) * df;
+  const gF = (p.is / vtF) * df;
   const iR = p.is * (er - 1);
-  const gR = (p.is / vt) * dr;
+  const gR = (p.is / vtR) * dr;
 
   const vce = vbe - vbc;
   const early = Math.max(0.2, 1 + vce / p.vaf);
@@ -216,9 +220,10 @@ export const BjtModel: DeviceModel = {
   stampTransient(ctx: StampContext, method: IntegrationMethod, dt: number) {
     const bp = getBjtParams(ctx.comp, ctx.params);
     if (dt <= 0) return;
+    const isPnp = ctx.comp.type === 'pnp' || ctx.comp.type === 'darlingtonPnp';
     const nB = ctx.nodes[0];
-    const nC = ctx.comp.type === 'pnp' ? ctx.nodes[2] : ctx.nodes[1];
-    const nE = ctx.comp.type === 'pnp' ? ctx.nodes[1] : ctx.nodes[2];
+    const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
+    const nE = isPnp ? ctx.nodes[1] : ctx.nodes[2];
     const scale = method === 'be' ? 1 / dt : 2 / dt;
 
     if (bp.cje > 0) {
@@ -233,17 +238,18 @@ export const BjtModel: DeviceModel = {
     }
   },
   stampNonlinear(ctx: NonlinearStampContext): boolean {
-    const isPnp = ctx.comp.type === 'pnp';
+    const isPnp = ctx.comp.type === 'pnp' || ctx.comp.type === 'darlingtonPnp';
     const pol = isPnp ? -1 : 1;
     const nB = ctx.nodes[0];
     const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
     const nE = isPnp ? ctx.nodes[1] : ctx.nodes[2];
     const bp = getBjtParams(ctx.comp, ctx.params);
-    const vCrit = VT_DEFAULT * Math.log(VT_DEFAULT / (Math.SQRT2 * bp.is));
+    const vtF = bp.nf * VT_DEFAULT;
+    const vCrit = vtF * Math.log(vtF / (Math.SQRT2 * bp.is));
 
     const vbeRaw = pol * (nodeV(ctx.xPrev, nB) - nodeV(ctx.xPrev, nE));
     const vbcRaw = pol * (nodeV(ctx.xPrev, nB) - nodeV(ctx.xPrev, nC));
-    const rBe = pnjlim(vbeRaw, ctx.state.vJunc1, VT_DEFAULT, vCrit);
+    const rBe = pnjlim(vbeRaw, ctx.state.vJunc1, vtF, vCrit);
     const rBc = pnjlim(vbcRaw, ctx.state.vJunc2, VT_DEFAULT, vCrit);
     const vbe = rBe.v;
     const vbc = rBc.v;
@@ -288,7 +294,7 @@ export const BjtModel: DeviceModel = {
     return !rBe.limited && !rBc.limited && Math.abs(vbeRaw - vbe) <= tolBe && Math.abs(vbcRaw - vbc) <= tolBc;
   },
   stampAC(ctx: AcStampContext) {
-    const isPnp = ctx.comp.type === 'pnp';
+    const isPnp = ctx.comp.type === 'pnp' || ctx.comp.type === 'darlingtonPnp';
     const nB = ctx.nodes[0];
     const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
     const nE = isPnp ? ctx.nodes[1] : ctx.nodes[2];
@@ -310,7 +316,7 @@ export const BjtModel: DeviceModel = {
     if (bp.cjc > 0) ctx.mna.stampAdmittance(nB, nC, 0, ctx.omega * bp.cjc);
   },
   noiseGenerators(ctx: NoiseContext): NoiseSource[] {
-    const isPnp = ctx.comp.type === 'pnp';
+    const isPnp = ctx.comp.type === 'pnp' || ctx.comp.type === 'darlingtonPnp';
     const nB = ctx.nodes[0];
     const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
     const nE = isPnp ? ctx.nodes[1] : ctx.nodes[2];
@@ -322,7 +328,7 @@ export const BjtModel: DeviceModel = {
     ];
   },
   updateHistory(ctx: HistoryUpdateContext) {
-    const isPnp = ctx.comp.type === 'pnp';
+    const isPnp = ctx.comp.type === 'pnp' || ctx.comp.type === 'darlingtonPnp';
     const pol = isPnp ? -1 : 1;
     const nB = ctx.nodes[0];
     const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
@@ -517,15 +523,19 @@ export const JfetModel: DeviceModel = {
   isNonlinear: () => true,
   isDynamic: () => false,
   stampNonlinear(ctx: NonlinearStampContext): boolean {
-    const vto = getNum(ctx.comp, 'vto', -1.8, ctx.params); // negative for N-JFET
+    const isP = ctx.comp.type === 'pjfet';
+    const pol = isP ? -1 : 1;
+    const vto = getNum(ctx.comp, 'vto', -1.8, ctx.params); // pinch-off (negative in SPICE N/P-JFET convention)
     const beta = Math.max(1e-6, getNum(ctx.comp, 'beta', 1.3e-3, ctx.params));
-    const [nG, nD, nS] = ctx.nodes;
-    const vdsRaw = nodeV(ctx.xPrev, nD) - nodeV(ctx.xPrev, nS);
-    const rev = vdsRaw < 0;
+    const nG = ctx.nodes[0];
+    const nD = isP ? ctx.nodes[2] : ctx.nodes[1];
+    const nS = isP ? ctx.nodes[1] : ctx.nodes[2];
+    const vdsSigned = pol * (nodeV(ctx.xPrev, nD) - nodeV(ctx.xPrev, nS));
+    const rev = vdsSigned < 0;
     const effD = rev ? nS : nD;
     const effS = rev ? nD : nS;
-    const vgsRaw = nodeV(ctx.xPrev, nG) - nodeV(ctx.xPrev, effS);
-    const vds = Math.abs(vdsRaw);
+    const vgsRaw = pol * (nodeV(ctx.xPrev, nG) - nodeV(ctx.xPrev, effS));
+    const vds = Math.abs(vdsSigned);
     const { v: vgs, limited } = fetlim(vgsRaw, ctx.state.vJunc1, vto);
 
     const vov = vgs - vto;
@@ -545,7 +555,7 @@ export const JfetModel: DeviceModel = {
         region = 'SAT';
       }
     }
-    const iEq = id - gm * vgs - gds * vds;
+    const iEq = pol * (id - gm * vgs - gds * vds);
     ctx.mna.stampConductance(effD, effS, gds);
     if (effD > 0) {
       if (nG > 0) ctx.mna.stamp(effD - 1, nG - 1, gm);
@@ -564,14 +574,22 @@ export const JfetModel: DeviceModel = {
     return !limited && Math.abs(vgsRaw - vgs) <= 1e-3;
   },
   updateHistory(ctx: HistoryUpdateContext) {
+    const isP = ctx.comp.type === 'pjfet';
+    const pol = isP ? -1 : 1;
     const dir = ctx.state.latch === 1 ? -1 : 1;
     const vto = getNum(ctx.comp, 'vto', -1.8, ctx.params);
     const beta = Math.max(1e-6, getNum(ctx.comp, 'beta', 1.3e-3, ctx.params));
     const vov = ctx.state.vJunc1 - vto;
     const vds = ctx.state.vJunc2;
-    const id = vov <= 0 ? 0 : vds < vov ? beta * (2 * vov * vds - vds * vds) : beta * vov * vov;
+    const idMag = vov <= 0 ? 0 : vds < vov ? beta * (2 * vov * vds - vds * vds) : beta * vov * vov;
+    const id = pol * dir * idMag;
     ctx.state.pinCurrents[0] = 0;
-    ctx.state.pinCurrents[1] = dir * id;
-    ctx.state.pinCurrents[2] = -dir * id;
+    if (isP) {
+      ctx.state.pinCurrents[1] = -id;
+      ctx.state.pinCurrents[2] = id;
+    } else {
+      ctx.state.pinCurrents[1] = id;
+      ctx.state.pinCurrents[2] = -id;
+    }
   }
 };

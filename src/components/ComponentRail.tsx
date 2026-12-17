@@ -10,6 +10,7 @@ const CATEGORY_ORDER: Array<{ id: ComponentCategory; label: string }> = [
   { id: 'passives', label: 'Passives' },
   { id: 'sources', label: 'Sources & RF' },
   { id: 'interactive', label: 'Switches & Outputs' },
+  { id: 'meters', label: 'Meters & Notes' },
   { id: 'semiconductors', label: 'Semiconductors' },
   { id: 'analogIcs', label: 'Analog ICs' },
   { id: 'digital74xx', label: 'Digital & 74xx' }

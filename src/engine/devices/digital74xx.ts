@@ -46,7 +46,7 @@ const FAMILY_LS: FamilyElectrical = {
   vOhDrop: 0.8
 };
 
-function getFamily(comp: ComponentInstance): FamilyElectrical {
+export function getFamily(comp: ComponentInstance): FamilyElectrical {
   return String(comp.params.family ?? '74HC') === '74LS' ? FAMILY_LS : FAMILY_HC;
 }
 
@@ -54,7 +54,7 @@ function getFamily(comp: ComponentInstance): FamilyElectrical {
 const pinMapCache = new Map<string, Record<string, number>>();
 const pinListCache = new Map<string, PinDef[]>();
 
-function getPinsCached(comp: ComponentInstance): { pins: PinDef[]; map: Record<string, number> } {
+export function getPinsCached(comp: ComponentInstance): { pins: PinDef[]; map: Record<string, number> } {
   const dip = Number(comp.params.dipMode ?? 0) === 1 ? 1 : 0;
   const key = `${comp.type}:${dip}`;
   let map = pinMapCache.get(key);
@@ -79,7 +79,7 @@ interface RailInfo {
   vss: number;
 }
 
-function readRails(comp: ComponentInstance, nodes: number[], x?: Float64Array): RailInfo {
+export function readRails(comp: ComponentInstance, nodes: number[], x?: Float64Array): RailInfo {
   const dip = Number(comp.params.dipMode ?? 0) === 1;
   if (!dip) {
     return { powered: true, nVcc: 0, nGnd: 0, vdd: 5.0, vss: 0.0 };
@@ -107,7 +107,7 @@ function readRails(comp: ComponentInstance, nodes: number[], x?: Float64Array): 
   };
 }
 
-function readLogicBit(
+export function readLogicBit(
   x: Float64Array,
   node: number,
   rails: RailInfo,
@@ -141,7 +141,7 @@ function ensureDigArrays(state: DigitalStepContext['state'], pinCount: number): 
  * Apply next desired output vector across pins with optional propagation delay `tpd`.
  * Returns true if any active output logic level actually changed in `state.digOut`.
  */
-function commitDigitalOutputs(
+export function commitDigitalOutputs(
   ctx: DigitalStepContext,
   desired: Int8Array,
   tpd: number
@@ -205,7 +205,7 @@ function stampControlPullUps(ctx: StampContext, pinNames: string[], isDip: boole
 }
 
 /** Stamp all driven outputs in `state.digOut` using Norton equivalents (fast & branch-free) */
-function stampDigitalOutputs(
+export function stampDigitalOutputs(
   ctx: StampContext,
   outputPinNames: string[],
   openCollectorLowOnly = false,

@@ -222,6 +222,20 @@ export function InspectorPane({
                             />
                             <span>{Number(curVal) === 1 ? 'Enabled' : 'Disabled'}</span>
                           </label>
+                        ) : schema.kind === 'text' ? (
+                          <input
+                            type="text"
+                            className="text-input"
+                            value={String(curVal)}
+                            onChange={(e) => {
+                              onUpdateComponent(selectedComp.id, {
+                                params: {
+                                  ...selectedComp.params,
+                                  [schema.key]: e.target.value
+                                }
+                              });
+                            }}
+                          />
                         ) : (
                           <input
                             type="text"

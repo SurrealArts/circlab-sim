@@ -47,8 +47,21 @@ export function evalAcWaveform(comp: ComponentInstance, time: number, params: Re
       return offset + amp * frac;
     }
     case 'sine':
-    default:
+    default: {
+      if (comp.type === 'amSource') {
+        const fc = Math.max(1, resolveVal(comp, 'carrierFreq', 10000, params));
+        const fm = Math.max(0.1, resolveVal(comp, 'modFreq', 1000, params));
+        const depth = Math.max(0, Math.min(2, resolveVal(comp, 'modDepth', 0.8, params)));
+        return offset + amp * (1 + depth * Math.sin(2 * Math.PI * fm * time)) * Math.sin(2 * Math.PI * fc * time + phaseRad);
+      }
+      if (comp.type === 'fmSource') {
+        const fc = Math.max(1, resolveVal(comp, 'carrierFreq', 10000, params));
+        const fm = Math.max(0.1, resolveVal(comp, 'modFreq', 1000, params));
+        const dev = Math.max(0, resolveVal(comp, 'deviationHz', 3000, params));
+        return offset + amp * Math.sin(2 * Math.PI * fc * time + (dev / fm) * Math.sin(2 * Math.PI * fm * time) + phaseRad);
+      }
       return offset + amp * Math.sin(2 * Math.PI * freq * time + phaseRad);
+    }
   }
 }
 
@@ -178,6 +191,9 @@ export const AcSourceModel: DeviceModel = {
     return `${comp.refDes} ${nodeNames[0]} ${nodeNames[1]} DC ${off} AC ${acMag} SIN(${off} ${amp} ${freq})`;
   }
 };
+
+export const AmSourceModel = AcSourceModel;
+export const FmSourceModel = AcSourceModel;
 
 export const CurrentSourceModel: DeviceModel = {
   extraVarCount: () => 0,

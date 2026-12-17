@@ -233,7 +233,7 @@ export function renderActiveLayer(
     }
 
     // Component refDes & value label
-    if (comp.type !== 'ground' && comp.type !== 'noConnect') {
+    if (comp.type !== 'ground' && comp.type !== 'noConnect' && comp.type !== 'textNote') {
       const sub = formatComponentSubtitle(comp, doc.params);
       ctx.font = '600 10.5px var(--font-mono), monospace';
       ctx.fillStyle = theme.textSecondary;

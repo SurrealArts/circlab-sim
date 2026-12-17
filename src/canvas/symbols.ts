@@ -303,7 +303,9 @@ export function drawComponentSymbol(
       break;
     }
 
-    case 'acSource': {
+    case 'acSource':
+    case 'amSource':
+    case 'fmSource': {
       ctx.beginPath();
       ctx.moveTo(0, -32);
       ctx.lineTo(0, -14);
@@ -315,11 +317,191 @@ export function drawComponentSymbol(
       ctx.fillStyle = theme.surface;
       ctx.fill();
       ctx.stroke();
+      if (comp.type === 'acSource') {
+        ctx.beginPath();
+        ctx.moveTo(-8, 0);
+        ctx.bezierCurveTo(-4, -9, 0, -9, 0, 0);
+        ctx.bezierCurveTo(0, 9, 4, 9, 8, 0);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = theme.accent;
+        ctx.font = '700 10px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(comp.type === 'amSource' ? 'AM' : 'FM', 0, 3.5);
+      }
+      break;
+    }
+
+    case 'memristor': {
+      ctx.strokeStyle = getLeadColor(0);
       ctx.beginPath();
-      ctx.moveTo(-8, 0);
-      ctx.bezierCurveTo(-4, -9, 0, -9, 0, 0);
-      ctx.bezierCurveTo(0, 9, 4, 9, 8, 0);
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-18, 0);
       ctx.stroke();
+      ctx.strokeStyle = getBodyStroke();
+      ctx.strokeRect(-18, -8, 36, 16);
+      ctx.fillStyle = stroke;
+      ctx.fillRect(10, -8, 8, 16);
+      ctx.beginPath();
+      ctx.moveTo(-18, 0);
+      ctx.lineTo(-12, 0);
+      ctx.lineTo(-12, -4);
+      ctx.lineTo(-4, -4);
+      ctx.lineTo(-4, 4);
+      ctx.lineTo(4, 4);
+      ctx.lineTo(4, 0);
+      ctx.lineTo(10, 0);
+      ctx.stroke();
+      ctx.strokeStyle = getLeadColor(1);
+      ctx.beginPath();
+      ctx.moveTo(18, 0);
+      ctx.lineTo(32, 0);
+      ctx.stroke();
+      ctx.strokeStyle = stroke;
+      break;
+    }
+
+    case 'sparkGap': {
+      const arc = visual?.operatingRegion === 'ARC';
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-8, 0);
+      ctx.moveTo(8, 0);
+      ctx.lineTo(32, 0);
+      ctx.moveTo(-8, -6);
+      ctx.lineTo(-8, 6);
+      ctx.moveTo(8, -6);
+      ctx.lineTo(8, 6);
+      ctx.stroke();
+      if (arc) {
+        ctx.strokeStyle = theme.warn;
+        ctx.beginPath();
+        ctx.moveTo(-7, 0);
+        ctx.lineTo(-2, -5);
+        ctx.lineTo(2, 5);
+        ctx.lineTo(7, 0);
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'tappedTransformer': {
+      ctx.beginPath();
+      ctx.moveTo(-32, -16);
+      ctx.lineTo(-14, -16);
+      ctx.moveTo(-32, 16);
+      ctx.lineTo(-14, 16);
+      for (let i = 0; i < 3; i++) {
+        ctx.arc(-14, -11 + i * 11, 5.5, -Math.PI / 2, Math.PI / 2, false);
+      }
+      ctx.moveTo(-3, -24);
+      ctx.lineTo(-3, 24);
+      ctx.moveTo(3, -24);
+      ctx.lineTo(3, 24);
+      ctx.moveTo(32, -32);
+      ctx.lineTo(14, -32);
+      ctx.moveTo(32, 0);
+      ctx.lineTo(14, 0);
+      ctx.moveTo(32, 32);
+      ctx.lineTo(14, 32);
+      ctx.moveTo(14, -32);
+      ctx.lineTo(14, 32);
+      ctx.stroke();
+      break;
+    }
+
+    case 'dcMotor': {
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-16, 0);
+      ctx.moveTo(16, 0);
+      ctx.lineTo(32, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, 16, 0, Math.PI * 2);
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      const ang = visual?.motorAngle ?? 0;
+      ctx.save();
+      ctx.rotate(ang);
+      ctx.strokeStyle = theme.accent;
+      ctx.beginPath();
+      ctx.moveTo(-9, 0);
+      ctx.lineTo(9, 0);
+      ctx.moveTo(4, -4);
+      ctx.lineTo(9, 0);
+      ctx.lineTo(4, 4);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = theme.textPrimary;
+      ctx.font = '700 8.5px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('M', 0, -6);
+      if (visual?.motorRpm !== undefined) {
+        ctx.fillStyle = theme.accent;
+        ctx.fillText(`${visual.motorRpm} rpm`, 0, 26);
+      }
+      break;
+    }
+
+    case 'voltmeter':
+    case 'ammeter':
+    case 'ohmmeter': {
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-22, 0);
+      ctx.moveTo(22, 0);
+      ctx.lineTo(32, 0);
+      ctx.stroke();
+      ctx.fillStyle = theme.surface;
+      ctx.fillRect(-22, -16, 44, 32);
+      ctx.strokeStyle = theme.accent;
+      ctx.strokeRect(-22, -16, 44, 32);
+      ctx.fillStyle = theme.accent;
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      const lbl = comp.type === 'voltmeter' ? 'V' : comp.type === 'ammeter' ? 'A' : 'Ω';
+      ctx.fillText(lbl, 0, -5);
+      ctx.fillStyle = theme.textPrimary;
+      ctx.font = '700 10px monospace';
+      ctx.fillText(visual?.readingText ?? '0', 0, 9);
+      break;
+    }
+
+    case 'wattmeter': {
+      ctx.beginPath();
+      ctx.moveTo(-32, -16);
+      ctx.lineTo(-24, -16);
+      ctx.moveTo(24, -16);
+      ctx.lineTo(32, -16);
+      ctx.moveTo(-32, 16);
+      ctx.lineTo(-24, 16);
+      ctx.moveTo(24, 16);
+      ctx.lineTo(32, 16);
+      ctx.stroke();
+      ctx.fillStyle = theme.surface;
+      ctx.fillRect(-24, -22, 48, 44);
+      ctx.strokeStyle = theme.accent;
+      ctx.strokeRect(-24, -22, 48, 44);
+      ctx.fillStyle = theme.accent;
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('WATT', 0, -8);
+      ctx.fillStyle = theme.textPrimary;
+      ctx.font = '700 10px monospace';
+      ctx.fillText(visual?.readingText ?? '0 W', 0, 8);
+      break;
+    }
+
+    case 'textNote': {
+      const fs = Math.max(9, Math.min(32, Number(comp.params.fontSize ?? 13)));
+      ctx.fillStyle = strokeOverride ?? theme.textPrimary;
+      ctx.font = `600 ${fs}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(comp.params.text ?? 'Note'), 0, 0);
+      ctx.textBaseline = 'alphabetic';
       break;
     }
 
@@ -411,6 +593,8 @@ export function drawComponentSymbol(
 
     case 'diode':
     case 'zener':
+    case 'varactor':
+    case 'tunnelDiode':
     case 'led': {
       const isLed = comp.type === 'led';
       const ledColor = LED_HEX[String(comp.params.color ?? 'red')] ?? LED_HEX.red;
@@ -429,7 +613,7 @@ export function drawComponentSymbol(
       ctx.beginPath();
       ctx.moveTo(-32, 0);
       ctx.lineTo(-9, 0);
-      ctx.moveTo(9, 0);
+      ctx.moveTo(comp.type === 'varactor' ? 14 : 9, 0);
       ctx.lineTo(32, 0);
       ctx.stroke();
 
@@ -448,6 +632,16 @@ export function drawComponentSymbol(
         ctx.lineTo(9, -10);
         ctx.lineTo(9, 10);
         ctx.lineTo(13, 11);
+      } else if (comp.type === 'varactor') {
+        ctx.moveTo(9, -10);
+        ctx.lineTo(9, 10);
+        ctx.moveTo(14, -10);
+        ctx.lineTo(14, 10);
+      } else if (comp.type === 'tunnelDiode') {
+        ctx.moveTo(6, -10);
+        ctx.lineTo(9, -10);
+        ctx.lineTo(9, 10);
+        ctx.lineTo(6, 10);
       } else {
         ctx.moveTo(9, -10);
         ctx.lineTo(9, 10);
@@ -466,11 +660,124 @@ export function drawComponentSymbol(
       break;
     }
 
+    case 'scr': {
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-9, 0);
+      ctx.moveTo(9, 0);
+      ctx.lineTo(32, 0);
+      ctx.moveTo(9, -10);
+      ctx.lineTo(9, 10);
+      ctx.moveTo(16, 32);
+      ctx.lineTo(16, 14);
+      ctx.lineTo(9, 7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-9, -10);
+      ctx.lineTo(9, 0);
+      ctx.lineTo(-9, 10);
+      ctx.closePath();
+      ctx.fillStyle = visual?.operatingRegion === 'ON (LATCHED)' ? theme.wirePos : theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'diac':
+    case 'triac': {
+      ctx.beginPath();
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-10, 0);
+      ctx.moveTo(10, 0);
+      ctx.lineTo(32, 0);
+      ctx.moveTo(-10, -11);
+      ctx.lineTo(-10, 11);
+      ctx.moveTo(10, -11);
+      ctx.lineTo(10, 11);
+      if (comp.type === 'triac') {
+        ctx.moveTo(16, 32);
+        ctx.lineTo(16, 14);
+        ctx.lineTo(10, 8);
+      }
+      ctx.stroke();
+      ctx.fillStyle = theme.surface;
+      ctx.beginPath();
+      ctx.moveTo(-10, -10);
+      ctx.lineTo(10, -4);
+      ctx.lineTo(-10, 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(10, -2);
+      ctx.lineTo(-10, 4);
+      ctx.lineTo(10, 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
+
+    case 'triode': {
+      ctx.beginPath();
+      ctx.arc(4, 0, 20, 0, Math.PI * 2);
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(16, -32);
+      ctx.lineTo(16, -12);
+      ctx.moveTo(-4, -12);
+      ctx.lineTo(20, -12);
+      ctx.moveTo(-32, 0);
+      ctx.lineTo(-6, 0);
+      ctx.moveTo(16, 32);
+      ctx.lineTo(16, 11);
+      ctx.lineTo(0, 11);
+      ctx.stroke();
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(-6, 0);
+      ctx.lineTo(18, 0);
+      ctx.stroke();
+      ctx.restore();
+      break;
+    }
+
+    case 'optocoupler': {
+      ctx.fillStyle = theme.surface;
+      ctx.fillRect(-24, -22, 48, 44);
+      ctx.strokeRect(-24, -22, 48, 44);
+      ctx.beginPath();
+      ctx.moveTo(-32, -16);
+      ctx.lineTo(-14, -16);
+      ctx.lineTo(-14, 16);
+      ctx.lineTo(-32, 16);
+      ctx.moveTo(32, -16);
+      ctx.lineTo(12, -16);
+      ctx.lineTo(6, -5);
+      ctx.moveTo(6, -10);
+      ctx.lineTo(6, 10);
+      ctx.moveTo(32, 16);
+      ctx.lineTo(12, 16);
+      ctx.lineTo(6, 5);
+      ctx.moveTo(-4, -4);
+      ctx.lineTo(2, -4);
+      ctx.moveTo(-4, 4);
+      ctx.lineTo(2, 4);
+      ctx.stroke();
+      break;
+    }
+
     case 'npn':
     case 'pnp':
+    case 'darlingtonNpn':
+    case 'darlingtonPnp':
     case 'nmos':
     case 'pmos':
-    case 'njfet': {
+    case 'njfet':
+    case 'pjfet': {
       // Circle body
       ctx.beginPath();
       ctx.arc(4, 0, 18, 0, Math.PI * 2);
@@ -491,11 +798,15 @@ export function drawComponentSymbol(
       ctx.lineTo(16, 13);
       ctx.lineTo(-4, 5);
       ctx.stroke();
-      // Emitter/Source arrow
+      // Label
       ctx.fillStyle = stroke;
-      ctx.font = '700 9px monospace';
+      ctx.font = '700 8px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(comp.type.toUpperCase(), 4, 3);
+      const tag =
+        comp.type === 'darlingtonNpn' ? 'DARLN' :
+        comp.type === 'darlingtonPnp' ? 'DARLP' :
+        comp.type.toUpperCase();
+      ctx.fillText(tag, 5, 3);
       break;
     }
 
@@ -546,6 +857,92 @@ export function drawComponentSymbol(
       }
       ctx.textBaseline = 'alphabetic';
       ctx.strokeStyle = stroke;
+      break;
+    }
+
+    case 'ota': {
+      ctx.beginPath();
+      ctx.moveTo(-22, -24);
+      ctx.lineTo(14, 0);
+      ctx.lineTo(-22, 24);
+      ctx.closePath();
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(17, 0, 5, 0, Math.PI * 2);
+      ctx.arc(22, 0, 5, 0, Math.PI * 2);
+      ctx.moveTo(-32, -16);
+      ctx.lineTo(-22, -16);
+      ctx.moveTo(-32, 16);
+      ctx.lineTo(-22, 16);
+      ctx.moveTo(27, 0);
+      ctx.lineTo(32, 0);
+      ctx.moveTo(0, 32);
+      ctx.lineTo(0, 10);
+      ctx.stroke();
+      ctx.fillStyle = stroke;
+      ctx.font = '700 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('+', -14, -12);
+      ctx.fillText('−', -14, 19);
+      break;
+    }
+
+    case 'gyrator': {
+      ctx.fillStyle = theme.surface;
+      ctx.fillRect(-22, -22, 44, 44);
+      ctx.strokeRect(-22, -22, 44, 44);
+      ctx.beginPath();
+      ctx.moveTo(-32, -16); ctx.lineTo(-22, -16);
+      ctx.moveTo(-32, 16); ctx.lineTo(-22, 16);
+      ctx.moveTo(22, -16); ctx.lineTo(32, -16);
+      ctx.moveTo(22, 16); ctx.lineTo(32, 16);
+      ctx.arc(-5, 0, 8, Math.PI * 0.6, Math.PI * 2.4);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(5, 0, 8, -Math.PI * 0.4, Math.PI * 1.4);
+      ctx.stroke();
+      ctx.fillStyle = theme.accent;
+      ctx.font = '700 8.5px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('GYR', 0, -13);
+      break;
+    }
+
+    case 'schmittNonInv': {
+      ctx.beginPath();
+      ctx.moveTo(-18, -16);
+      ctx.lineTo(18, 0);
+      ctx.lineTo(-18, 16);
+      ctx.closePath();
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-32, 0); ctx.lineTo(-18, 0);
+      ctx.moveTo(18, 0); ctx.lineTo(32, 0);
+      // Hysteresis loop symbol inside triangle
+      ctx.moveTo(-12, 4); ctx.lineTo(-4, 4); ctx.lineTo(-4, -4); ctx.lineTo(2, -4);
+      ctx.moveTo(-8, 4); ctx.lineTo(-8, -4); ctx.lineTo(-2, -4);
+      ctx.stroke();
+      break;
+    }
+
+    case 'tristate': {
+      ctx.beginPath();
+      ctx.moveTo(-18, -16);
+      ctx.lineTo(18, 0);
+      ctx.lineTo(-18, 16);
+      ctx.closePath();
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-32, 0); ctx.lineTo(-18, 0);
+      ctx.moveTo(18, 0); ctx.lineTo(32, 0);
+      ctx.moveTo(0, -32); ctx.lineTo(0, -8);
+      ctx.stroke();
       break;
     }
 
@@ -678,6 +1075,18 @@ export function drawComponentSymbol(
         ctx.fillStyle = st === 'HI' ? theme.danger : st === 'LO' ? theme.accent : theme.warn;
         ctx.font = '700 11px monospace';
         ctx.fillText(st, 0, 6);
+      } else if (comp.type === 'ledMatrix') {
+        const vals = visual?.matrixValues ?? [];
+        const ledCol = LED_HEX[String(comp.params.color ?? 'red')] ?? LED_HEX.red;
+        for (let r = 0; r < 4; r++) {
+          for (let c = 0; c < 4; c++) {
+            const br = vals[r * 4 + c] ?? 0;
+            ctx.fillStyle = br > 0.05 ? ledCol : 'rgba(148,163,184,0.18)';
+            ctx.beginPath();
+            ctx.arc(-15 + c * 10, -14 + r * 10, 3.6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
       }
       break;
     }
@@ -688,6 +1097,20 @@ export function drawComponentSymbol(
 
 export function formatComponentSubtitle(comp: ComponentInstance, params: Record<string, number> = {}): string {
   const cat = COMPONENT_CATALOG[comp.type];
+  if (
+    comp.type === 'textNote' ||
+    comp.type === 'dcMotor' ||
+    comp.type === 'voltmeter' ||
+    comp.type === 'ammeter' ||
+    comp.type === 'ohmmeter' ||
+    comp.type === 'wattmeter'
+  ) {
+    return '';
+  }
+  if (comp.type === 'amSource' || comp.type === 'fmSource') {
+    const fc = formatSiValue(parseSiValue(comp.params.carrierFreq, params) ?? 10000, 'Hz');
+    return `${comp.type === 'amSource' ? 'AM' : 'FM'} ${fc}`;
+  }
   if (comp.type === 'resistor') return formatSiValue(parseSiValue(comp.params.resistance, params) ?? 1000, 'Ω');
   if (comp.type === 'capacitor' || comp.type === 'polCapacitor') return formatSiValue(parseSiValue(comp.params.capacitance, params) ?? 1e-6, 'F');
   if (comp.type === 'inductor') return formatSiValue(parseSiValue(comp.params.inductance, params) ?? 10e-3, 'H');

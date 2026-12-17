@@ -1,3 +1,4 @@
+import { EXTRA_CATALOG } from './catalogExtra';
 import type { ComponentCatalogEntry, ComponentType, PinDef } from './types';
 
 /** Helper to generate standard dual-inline physical pins (left = top-to-bottom 1..N/2, right = bottom-to-top N/2+1..N). */
@@ -1551,5 +1552,6 @@ export const COMPONENT_CATALOG: Record<ComponentType, ComponentCatalogEntry> = {
       { id: 'in', name: 'IN', dx: -48, dy: 0, direction: 'passive', side: 'left' },
       { id: 'out', name: 'OUT', dx: 48, dy: 0, direction: 'passive', side: 'right' }
     ]
-  }
+  },
+  ...EXTRA_CATALOG
 };

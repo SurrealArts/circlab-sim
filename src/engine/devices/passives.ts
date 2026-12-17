@@ -357,6 +357,105 @@ export const TransformerModel: DeviceModel = {
   }
 };
 
+/** Center-Tapped Transformer (pins: p1, p2, s1, ct, s2; 3 extra branch current variables). */
+export const TappedTransformerModel: DeviceModel = {
+  extraVarCount: () => 3, // I1, I2a, I2b
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const [p1, p2, s1, ct, s2] = ctx.nodes;
+    const [r1, r2, r3] = ctx.extraRows;
+    if (p1 > 0) { ctx.mna.stamp(p1 - 1, r1, 1); ctx.mna.stamp(r1, p1 - 1, 1); }
+    if (p2 > 0) { ctx.mna.stamp(p2 - 1, r1, -1); ctx.mna.stamp(r1, p2 - 1, -1); }
+    if (s1 > 0) { ctx.mna.stamp(s1 - 1, r2, 1); ctx.mna.stamp(r2, s1 - 1, 1); }
+    if (ct > 0) { ctx.mna.stamp(ct - 1, r2, -1); ctx.mna.stamp(r2, ct - 1, -1); }
+    if (ct > 0) { ctx.mna.stamp(ct - 1, r3, 1); ctx.mna.stamp(r3, ct - 1, 1); }
+    if (s2 > 0) { ctx.mna.stamp(s2 - 1, r3, -1); ctx.mna.stamp(r3, s2 - 1, -1); }
+  },
+  stampDc(ctx: StampContext) {
+    const [r1, r2, r3] = ctx.extraRows;
+    ctx.mna.stamp(r1, r1, -1e-3);
+    ctx.mna.stamp(r2, r2, -1e-3);
+    ctx.mna.stamp(r3, r3, -1e-3);
+  },
+  stampTransient(ctx: StampContext, method: IntegrationMethod, dt: number) {
+    const l1 = Math.max(1e-9, resolveVal(ctx.comp, 'l1', 0.1, ctx.params));
+    const ratio = Math.max(0.05, resolveVal(ctx.comp, 'turnsRatio', 1, ctx.params));
+    const l2Half = l1 * ratio * ratio * 0.25;
+    const k = Math.max(-0.9999, Math.min(0.9999, resolveVal(ctx.comp, 'coupling', 0.999, ctx.params)));
+    const m12 = k * Math.sqrt(l1 * l2Half);
+    const m23 = k * l2Half;
+    const [r1, r2, r3] = ctx.extraRows;
+    const scale = method === 'be' ? 1 / dt : 2 / dt;
+
+    ctx.mna.stamp(r1, r1, -l1 * scale);
+    ctx.mna.stamp(r1, r2, -m12 * scale);
+    ctx.mna.stamp(r1, r3, -m12 * scale);
+    ctx.mna.stamp(r2, r1, -m12 * scale);
+    ctx.mna.stamp(r2, r2, -l2Half * scale);
+    ctx.mna.stamp(r2, r3, -m23 * scale);
+    ctx.mna.stamp(r3, r1, -m12 * scale);
+    ctx.mna.stamp(r3, r2, -m23 * scale);
+    ctx.mna.stamp(r3, r3, -l2Half * scale);
+
+    const i1 = ctx.state.iPrev;
+    const i2 = ctx.state.iPrev2 ?? 0;
+    const i3 = ctx.state.iStage ?? 0;
+    const v1 = ctx.state.vPrev;
+    const v2 = ctx.state.vPrev2 ?? 0;
+    const v3 = ctx.state.vStage ?? 0;
+
+    const rhs1 = -(l1 * i1 + m12 * i2 + m12 * i3) * scale - (method === 'be' ? 0 : v1);
+    const rhs2 = -(m12 * i1 + l2Half * i2 + m23 * i3) * scale - (method === 'be' ? 0 : v2);
+    const rhs3 = -(m12 * i1 + m23 * i2 + l2Half * i3) * scale - (method === 'be' ? 0 : v3);
+    ctx.mna.stampRhs(r1, rhs1);
+    ctx.mna.stampRhs(r2, rhs2);
+    ctx.mna.stampRhs(r3, rhs3);
+  },
+  stampAC(ctx: AcStampContext) {
+    const l1 = Math.max(1e-9, resolveVal(ctx.comp, 'l1', 0.1, ctx.params));
+    const ratio = Math.max(0.05, resolveVal(ctx.comp, 'turnsRatio', 1, ctx.params));
+    const l2Half = l1 * ratio * ratio * 0.25;
+    const k = Math.max(-0.9999, Math.min(0.9999, resolveVal(ctx.comp, 'coupling', 0.999, ctx.params)));
+    const m12 = k * Math.sqrt(l1 * l2Half);
+    const m23 = k * l2Half;
+    const [p1, p2, s1, ct, s2] = ctx.nodes;
+    const [r1, r2, r3] = ctx.extraRows;
+    if (p1 > 0) { ctx.mna.stamp(p1 - 1, r1, 1, 0); ctx.mna.stamp(r1, p1 - 1, 1, 0); }
+    if (p2 > 0) { ctx.mna.stamp(p2 - 1, r1, -1, 0); ctx.mna.stamp(r1, p2 - 1, -1, 0); }
+    if (s1 > 0) { ctx.mna.stamp(s1 - 1, r2, 1, 0); ctx.mna.stamp(r2, s1 - 1, 1, 0); }
+    if (ct > 0) { ctx.mna.stamp(ct - 1, r2, -1, 0); ctx.mna.stamp(r2, ct - 1, -1, 0); }
+    if (ct > 0) { ctx.mna.stamp(ct - 1, r3, 1, 0); ctx.mna.stamp(r3, ct - 1, 1, 0); }
+    if (s2 > 0) { ctx.mna.stamp(s2 - 1, r3, -1, 0); ctx.mna.stamp(r3, s2 - 1, -1, 0); }
+    ctx.mna.stamp(r1, r1, -1e-4, -ctx.omega * l1);
+    ctx.mna.stamp(r1, r2, 0, -ctx.omega * m12);
+    ctx.mna.stamp(r1, r3, 0, -ctx.omega * m12);
+    ctx.mna.stamp(r2, r1, 0, -ctx.omega * m12);
+    ctx.mna.stamp(r2, r2, -1e-4, -ctx.omega * l2Half);
+    ctx.mna.stamp(r2, r3, 0, -ctx.omega * m23);
+    ctx.mna.stamp(r3, r1, 0, -ctx.omega * m12);
+    ctx.mna.stamp(r3, r2, 0, -ctx.omega * m23);
+    ctx.mna.stamp(r3, r3, -1e-4, -ctx.omega * l2Half);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const i1 = ctx.x[ctx.extraRows[0]];
+    const i2 = ctx.x[ctx.extraRows[1]];
+    const i3 = ctx.x[ctx.extraRows[2]];
+    ctx.state.iPrev = i1;
+    ctx.state.iPrev2 = i2;
+    ctx.state.iStage = i3;
+    ctx.state.vPrev = nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1]);
+    ctx.state.vPrev2 = nodeV(ctx.x, ctx.nodes[2]) - nodeV(ctx.x, ctx.nodes[3]);
+    ctx.state.vStage = nodeV(ctx.x, ctx.nodes[3]) - nodeV(ctx.x, ctx.nodes[4]);
+    ctx.state.pinCurrents[0] = i1;
+    ctx.state.pinCurrents[1] = -i1;
+    ctx.state.pinCurrents[2] = i2;
+    ctx.state.pinCurrents[3] = i3 - i2;
+    ctx.state.pinCurrents[4] = -i3;
+  }
+};
+
 export const FuseModel: DeviceModel = {
   extraVarCount: () => 0,
   internalNodeCount: () => 0,
