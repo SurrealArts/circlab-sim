@@ -48,6 +48,35 @@ import {
   OpAmpModel,
   RegulatorModel
 } from './analogIcs';
+import {
+  ClockModel,
+  DffModel,
+  GateAndModel,
+  GateNandModel,
+  GateNorModel,
+  GateNotModel,
+  GateOrModel,
+  GateXnorModel,
+  GateXorModel,
+  Ic7400Model,
+  Ic7402Model,
+  Ic7404Model,
+  Ic7408Model,
+  Ic74138Model,
+  Ic74151Model,
+  Ic7432Model,
+  Ic7447Model,
+  Ic7448Model,
+  Ic74595Model,
+  Ic7474Model,
+  Ic7486Model,
+  Ic7490Model,
+  Ic7493Model,
+  JkffModel,
+  LogicInputModel,
+  LogicOutputModel,
+  SchmittInvModel
+} from './digital74xx';
 
 const NOOP_MODEL: DeviceModel = {
   extraVarCount: () => 0,
@@ -106,7 +135,34 @@ const registry = new Map<ComponentType, DeviceModel>([
   ['comparator', ComparatorModel],
   ['ne555', Ne555Model],
   ['regulator', RegulatorModel],
-  ['analogSwitch', AnalogSwitchModel]
+  ['analogSwitch', AnalogSwitchModel],
+  ['logicInput', LogicInputModel],
+  ['logicOutput', LogicOutputModel],
+  ['clock', ClockModel],
+  ['gateNot', GateNotModel],
+  ['gateAnd', GateAndModel],
+  ['gateNand', GateNandModel],
+  ['gateOr', GateOrModel],
+  ['gateNor', GateNorModel],
+  ['gateXor', GateXorModel],
+  ['gateXnor', GateXnorModel],
+  ['schmittInv', SchmittInvModel],
+  ['dff', DffModel],
+  ['jkff', JkffModel],
+  ['ic7400', Ic7400Model],
+  ['ic7402', Ic7402Model],
+  ['ic7404', Ic7404Model],
+  ['ic7408', Ic7408Model],
+  ['ic7432', Ic7432Model],
+  ['ic7486', Ic7486Model],
+  ['ic7447', Ic7447Model],
+  ['ic7448', Ic7448Model],
+  ['ic7490', Ic7490Model],
+  ['ic7493', Ic7493Model],
+  ['ic7474', Ic7474Model],
+  ['ic74138', Ic74138Model],
+  ['ic74151', Ic74151Model],
+  ['ic74595', Ic74595Model]
 ]);
 
 export function registerDeviceModel(type: ComponentType, model: DeviceModel): void {

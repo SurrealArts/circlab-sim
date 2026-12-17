@@ -18,7 +18,7 @@ export class LiveSimEngine {
   private runtimes: IslandRuntime[] = [];
   private baseDt = 2e-5;
   private curDt = 2e-5;
-  private minDt = 5e-9;
+  private minDt = 1e-9;
   private goodSteps = 0;
   private beDamperSteps = 0;
 
@@ -73,7 +73,7 @@ export class LiveSimEngine {
   }
 
   setTimeStep(dt: number): void {
-    this.baseDt = Math.max(1e-8, Math.min(1e-2, dt));
+    this.baseDt = Math.max(1e-9, Math.min(1e-2, dt));
     this.curDt = this.baseDt;
     for (const rt of this.runtimes) rt.linearFactored = false;
   }
@@ -269,6 +269,7 @@ export class LiveSimEngine {
 
       // Dynamic gmin rescue if NR struggles past 20 iterations
       const gmin = iter > 20 ? Math.min(1e-2, Math.pow(10, -10 + (iter - 20) * 0.4)) : GMIN_DEFAULT;
+      for (let ln = 1; ln <= rt.localNodeCount; ln++) mna.stampConductance(ln, 0, gmin);
       for (const slot of slots) {
         slot.model.stampLinear?.({
           mna,

@@ -12,6 +12,8 @@ interface DmmLogicPanelProps {
 
 export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps) {
   const [subTab, setSubTab] = useState<'dmm' | 'logic'>('dmm');
+  const [trigEdge, setTrigEdge] = useState<'free' | 'rising' | 'falling'>('free');
+  const [trigCh, setTrigCh] = useState<number>(0);
   const [nodeA, setNodeA] = useState<string>(store.nodeNames[1] ?? 'GND');
   const [nodeB, setNodeB] = useState<string>('GND');
   const [dmmVal, setDmmVal] = useState({ vDiff: 0, compI: 0, compP: 0 });
@@ -52,15 +54,63 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
           ctx.fillStyle = theme.isDark ? '#070b12' : '#f1f5f9';
           ctx.fillRect(0, 0, w, h);
 
-          // Sample top 8 non-ground nodes as digital channels (>2.0V = 1)
+          // Sample top 8 non-ground nodes as digital channels (>2.0V = 1) + 4-bit hex bus decode strip
           const chCount = Math.min(8, Math.max(1, store.nodeNames.length - 1));
-          const rowH = h / chCount;
-          const samples = 256;
+          const busStripH = 18;
+          const rowH = (h - busStripH) / chCount;
+          const samples = Math.min(256, Math.max(8, store.logicSampleCount || 256));
           const ptr = store.logicWritePtr;
           const N = store.logicSize;
+          const plotLeft = 58;
+          const plotW = w - plotLeft - 8;
+
+          // Edge trigger alignment offset in ring buffer
+          let endOffset = 0;
+          if (trigEdge !== 'free' && trigCh < chCount && store.logicSampleCount > 2) {
+            const tBuf = store.logicBuffers[trigCh];
+            for (let back = 1; back < store.logicSampleCount - samples; back++) {
+              const cur = tBuf[(ptr - back + N) % N];
+              const prev = tBuf[(ptr - back - 1 + N) % N];
+              if ((trigEdge === 'rising' && prev === 0 && cur === 1) ||
+                  (trigEdge === 'falling' && prev === 1 && cur === 0)) {
+                endOffset = back - 1;
+                break;
+              }
+            }
+          }
+
+          // Top Hex Bus D3..D0 Decode Strip
+          ctx.fillStyle = theme.isDark ? 'rgba(78, 166, 255, 0.10)' : 'rgba(30, 64, 175, 0.08)';
+          ctx.fillRect(plotLeft, 0, plotW, busStripH);
+          ctx.fillStyle = theme.textMuted;
+          ctx.font = '600 10px monospace';
+          ctx.fillText('BUS[3:0]', 6, 13);
+
+          const sampleAt = (ch: number, s: number) =>
+            store.logicBuffers[ch][(ptr - endOffset - samples + s + N * 2) % N];
+
+          let prevHex = -1;
+          for (let s = 0; s < samples; s++) {
+            const nibble =
+              (sampleAt(0, s) & 1) |
+              ((sampleAt(1, s) & 1) << 1) |
+              ((sampleAt(2, s) & 1) << 2) |
+              ((sampleAt(3, s) & 1) << 3);
+            if (s === 0 || nibble !== prevHex) {
+              const x = plotLeft + (s / (samples - 1)) * plotW;
+              ctx.strokeStyle = theme.borderStrong;
+              ctx.beginPath();
+              ctx.moveTo(x, 1);
+              ctx.lineTo(x, busStripH - 1);
+              ctx.stroke();
+              ctx.fillStyle = theme.accent;
+              ctx.fillText(nibble.toString(16).toUpperCase(), x + 3, 13);
+              prevHex = nibble;
+            }
+          }
 
           for (let ch = 0; ch < chCount; ch++) {
-            const yBase = ch * rowH;
+            const yBase = busStripH + ch * rowH;
             ctx.fillStyle = theme.textSecondary;
             ctx.font = '600 10.5px monospace';
             ctx.fillText(store.nodeNames[ch + 1] ?? `D${ch}`, 6, yBase + rowH * 0.65);
@@ -68,16 +118,13 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
             ctx.strokeStyle = theme.chColors[ch % 4];
             ctx.lineWidth = 1.6;
             ctx.beginPath();
-            const buf = store.logicBuffers[ch];
-            const plotLeft = 58;
-            const plotW = w - plotLeft - 8;
             for (let s = 0; s < samples; s++) {
-              const bit = buf[(ptr - samples + s + N) % N];
+              const bit = sampleAt(ch, s);
               const x = plotLeft + (s / (samples - 1)) * plotW;
               const y = bit ? yBase + 4 : yBase + rowH - 5;
               if (s === 0) ctx.moveTo(x, y);
               else {
-                const prevBit = buf[(ptr - samples + s - 1 + N) % N];
+                const prevBit = sampleAt(ch, s - 1);
                 const prevY = prevBit ? yBase + 4 : yBase + rowH - 5;
                 if (prevY !== y) ctx.lineTo(x, prevY);
                 ctx.lineTo(x, y);
@@ -91,7 +138,7 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [subTab, store]);
+  }, [subTab, store, trigEdge, trigCh]);
 
   const selComp = doc.components.find((c) => c.id === selectedCompId);
 
@@ -105,6 +152,21 @@ export function DmmLogicPanel({ doc, store, selectedCompId }: DmmLogicPanelProps
           <button type="button" className="btn" aria-pressed={subTab === 'logic'} onClick={() => setSubTab('logic')}>
             8-Ch Logic Analyzer
           </button>
+          {subTab === 'logic' && (
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', fontSize: 11 }}>
+              <span>Trigger:</span>
+              <select className="text-input" value={trigEdge} onChange={(e) => setTrigEdge(e.target.value as 'free' | 'rising' | 'falling')}>
+                <option value="free">Free Run</option>
+                <option value="rising">Rising ↑</option>
+                <option value="falling">Falling ↓</option>
+              </select>
+              <select className="text-input" value={trigCh} onChange={(e) => setTrigCh(Number(e.target.value))}>
+                {Array.from({ length: 8 }, (_, i) => (
+                  <option key={i} value={i}>D{i} ({store.nodeNames[i + 1] ?? `D${i}`})</option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
 
         {subTab === 'dmm' ? (

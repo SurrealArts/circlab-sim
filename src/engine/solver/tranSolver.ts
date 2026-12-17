@@ -25,6 +25,7 @@ function solveRtStep(
     mna.clear();
     for (const ln of rt.localBleedNodes) mna.stampConductance(ln, 0, 1e-8);
     const gmin = iter > 25 ? Math.min(1e-2, Math.pow(10, -10 + (iter - 25) * 0.4)) : GMIN_DEFAULT;
+    for (let ln = 1; ln <= rt.localNodeCount; ln++) mna.stampConductance(ln, 0, gmin);
 
     for (const slot of slots) {
       slot.model.stampLinear?.({
