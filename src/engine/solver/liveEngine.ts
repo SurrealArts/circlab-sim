@@ -364,6 +364,15 @@ export class LiveSimEngine {
     }
     this.store.pushScopeSample(chVals[0], chVals[1], chVals[2], chVals[3], dt);
 
+    // Sample up to 16 non-ground nodes for Logic Analyzer
+    const lPtr = this.store.logicWritePtr;
+    const maxLog = Math.min(16, this.store.nodeVoltages.length - 1);
+    for (let ch = 0; ch < maxLog; ch++) {
+      this.store.logicBuffers[ch][lPtr] = this.store.nodeVoltages[ch + 1] >= 2.0 ? 1 : 0;
+    }
+    this.store.logicWritePtr = (lPtr + 1) % this.store.logicSize;
+    this.store.logicSampleCount = Math.min(this.store.logicSize, this.store.logicSampleCount + 1);
+
     // Speaker audio sample
     for (const rt of this.runtimes) {
       for (const slot of rt.slots) {

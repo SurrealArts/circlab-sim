@@ -1,0 +1,767 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { readCanvasTheme } from '../canvas/colors';
+import { buildManhattanPoints, moveComponentPreservingWires, snapPoint } from '../canvas/router';
+import {
+  hitTestSchematic,
+  renderActiveLayer,
+  renderGridLayer,
+  screenToWorld,
+  type Viewport
+} from '../canvas/schematicRenderer';
+import type { CompiledCircuit } from '../engine/compiler/topology';
+import { COMPONENT_CATALOG } from '../engine/model/catalog';
+import type { CircuitDocument, ComponentInstance, Point } from '../engine/model/types';
+import { formatSiValue } from '../engine/utils/si';
+import type { LiveSimEngine } from '../engine/solver/liveEngine';
+import type { EditorTool } from './Toolbar';
+
+interface SchematicCanvasProps {
+  doc: CircuitDocument;
+  compiled: CompiledCircuit | undefined;
+  engine: LiveSimEngine;
+  tool: EditorTool;
+  onToolChange: (t: EditorTool) => void;
+  selectedIds: Set<string>;
+  onSelectIds: (ids: Set<string>) => void;
+  onChangeDoc: (next: CircuitDocument, recordHistory?: boolean) => void;
+  onToggleLiveSwitch: (compId: string) => void;
+  onSetLiveParam: (compId: string, key: string, val: number | string) => void;
+  onAddProbe: (kind: 'voltage' | 'diff' | 'current' | 'power', targetA: string, targetB?: string) => void;
+  showOpOverlays: boolean;
+  onToggleOpOverlays: () => void;
+  fitSignal: number;
+  focusPoint: Point | null;
+}
+
+export function SchematicCanvas({
+  doc,
+  compiled,
+  engine,
+  tool,
+  onToolChange,
+  selectedIds,
+  onSelectIds,
+  onChangeDoc,
+  onToggleLiveSwitch,
+  onSetLiveParam,
+  onAddProbe,
+  showOpOverlays,
+  onToggleOpOverlays,
+  fitSignal,
+  focusPoint
+}: SchematicCanvasProps) {
+  const gridCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const vpRef = useRef<Viewport>({ panX: 180, panY: 160, zoom: 1.0 });
+
+  const [zoomPct, setZoomPct] = useState(100);
+  const [showVoltages, setShowVoltages] = useState(true);
+  const [showCurrentDots, setShowCurrentDots] = useState(true);
+  const [showPowerHeatmap, setShowPowerHeatmap] = useState(false);
+  const [colorblindSafe, setColorblindSafe] = useState(false);
+  const [hoverText, setHoverText] = useState('Hover any node or part');
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState('');
+
+  // Mutable interaction state for 60fps rAF loop
+  const interactionRef = useRef<{
+    hoveredCompId: string | null;
+    hoveredNodeId: number | null;
+    wireStart: Point | null;
+    wirePreview: Point[] | undefined;
+    wireFlip: boolean;
+    draggingCompId: string | null;
+    panning: boolean;
+    panStart: Point;
+    marqueeStart: Point | null;
+    marqueeRect: { x: number; y: number; w: number; h: number } | null;
+    probeDragStartNode: string | null;
+    spaceHeld: boolean;
+    pulsePin: { x: number; y: number; untilMs: number } | null;
+    gridDirty: boolean;
+  }>({
+    hoveredCompId: null,
+    hoveredNodeId: null,
+    wireStart: null,
+    wirePreview: undefined,
+    wireFlip: false,
+    draggingCompId: null,
+    panning: false,
+    panStart: { x: 0, y: 0 },
+    marqueeStart: null,
+    marqueeRect: null,
+    probeDragStartNode: null,
+    spaceHeld: false,
+    pulsePin: null,
+    gridDirty: true
+  });
+
+  // Fit view to schematic bounds
+  const fitView = useCallback(() => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    const cw = canvas.clientWidth || 800;
+    const ch = canvas.clientHeight || 500;
+    if (doc.components.length === 0) {
+      vpRef.current = { panX: cw / 2, panY: ch / 2, zoom: 1 };
+      setZoomPct(100);
+      interactionRef.current.gridDirty = true;
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const c of doc.components) {
+      minX = Math.min(minX, c.x - 64);
+      minY = Math.min(minY, c.y - 64);
+      maxX = Math.max(maxX, c.x + 64);
+      maxY = Math.max(maxY, c.y + 64);
+    }
+    const bw = Math.max(160, maxX - minX);
+    const bh = Math.max(160, maxY - minY);
+    const zoom = Math.max(0.45, Math.min(1.6, Math.min((cw - 80) / bw, (ch - 80) / bh)));
+    vpRef.current = {
+      panX: cw / 2 - ((minX + maxX) / 2) * zoom,
+      panY: ch / 2 - ((minY + maxY) / 2) * zoom,
+      zoom
+    };
+    setZoomPct(Math.round(zoom * 100));
+    interactionRef.current.gridDirty = true;
+  }, [doc.components]);
+
+  useEffect(() => {
+    fitView();
+  }, [fitSignal]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!focusPoint || !activeCanvasRef.current) return;
+    const cw = activeCanvasRef.current.clientWidth || 800;
+    const ch = activeCanvasRef.current.clientHeight || 500;
+    const z = vpRef.current.zoom;
+    vpRef.current.panX = cw / 2 - focusPoint.x * z;
+    vpRef.current.panY = ch / 2 - focusPoint.y * z;
+    interactionRef.current.pulsePin = { x: focusPoint.x, y: focusPoint.y, untilMs: performance.now() + 2000 };
+    interactionRef.current.gridDirty = true;
+  }, [focusPoint]);
+
+  // 60fps Canvas Loop (runs LiveSimEngine stepFrame + Layer 0/1 rendering)
+  useEffect(() => {
+    let rafId = 0;
+    let lastReadoutMs = 0;
+
+    const tick = (now: number) => {
+      engine.stepFrame(36, 8);
+
+      const gridC = gridCanvasRef.current;
+      const activeC = activeCanvasRef.current;
+      const theme = readCanvasTheme();
+
+      if (gridC && interactionRef.current.gridDirty) {
+        renderGridLayer(gridC, vpRef.current, theme);
+        interactionRef.current.gridDirty = false;
+      }
+      if (activeC) {
+        renderActiveLayer(activeC, doc, compiled, engine.store, vpRef.current, theme, {
+          selectedIds,
+          hoveredCompId: interactionRef.current.hoveredCompId,
+          hoveredNodeId: interactionRef.current.hoveredNodeId,
+          showVoltages,
+          showCurrentDots,
+          showPowerHeatmap,
+          showOpOverlays,
+          colorblindSafe,
+          wirePreview: interactionRef.current.wirePreview,
+          marqueeRect: interactionRef.current.marqueeRect,
+          pulsePin: interactionRef.current.pulsePin
+        });
+      }
+
+      // Throttled 12Hz hover readout refresh
+      if (now - lastReadoutMs > 85) {
+        lastReadoutMs = now;
+        const hNode = interactionRef.current.hoveredNodeId;
+        const hComp = interactionRef.current.hoveredCompId;
+        if (hNode !== null && compiled) {
+          const v = engine.store.nodeVoltages[hNode] ?? 0;
+          setHoverText(`Node ${compiled.nodeNames[hNode] ?? 'GND'}: ${formatSiValue(v, 'V', 4)}`);
+        } else if (hComp) {
+          const c = doc.components.find((x) => x.id === hComp);
+          const i = engine.store.componentCurrents.get(hComp) ?? 0;
+          const p = engine.store.componentPowers.get(hComp) ?? 0;
+          if (c) {
+            setHoverText(`${c.refDes}: I = ${formatSiValue(i, 'A', 3)} · P = ${formatSiValue(p, 'W', 3)}`);
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [doc, compiled, engine, selectedIds, showVoltages, showCurrentDots, showPowerHeatmap, showOpOverlays, colorblindSafe]);
+
+  // ResizeObserver for crisp HiDPI grid redraw
+  useEffect(() => {
+    const el = activeCanvasRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      interactionRef.current.gridDirty = true;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Theme change listener -> redraw grid
+  useEffect(() => {
+    const obs = new MutationObserver(() => {
+      interactionRef.current.gridDirty = true;
+    });
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => obs.disconnect();
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+        setCmdQuery('');
+        return;
+      }
+      if (e.key === ' ') {
+        interactionRef.current.spaceHeld = true;
+        if (interactionRef.current.wireStart) {
+          e.preventDefault();
+          interactionRef.current.wireFlip = !interactionRef.current.wireFlip;
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        interactionRef.current.wireStart = null;
+        interactionRef.current.wirePreview = undefined;
+        setCmdOpen(false);
+        onToolChange('select');
+        onSelectIds(new Set());
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'v') onToolChange('select');
+      else if (k === 'h') onToolChange('pan');
+      else if (k === 'w') onToolChange('wire');
+      else if (k === 'p') onToolChange('probe');
+      else if (k === 'x') onToolChange('delete');
+      else if (k === 'f') fitView();
+      else if (k === 'r' && !e.ctrlKey && !e.metaKey) {
+        if (selectedIds.size === 1) {
+          const id = Array.from(selectedIds)[0];
+          const next = {
+            ...doc,
+            components: doc.components.map((c) =>
+              c.id === id ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) } : c
+            )
+          };
+          onChangeDoc(next, true);
+        } else {
+          onToolChange({ place: 'resistor' });
+        }
+      } else if (k === 'c' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'capacitor' });
+      else if (k === 'l') onToolChange({ place: 'inductor' });
+      else if (k === 'g') onToolChange({ place: 'ground' });
+      else if (k === 'd') onToolChange({ place: 'diode' });
+      else if (k === 'q') onToolChange({ place: 'npn' });
+      else if (k === 'a' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'opamp' });
+      else if (k === 'n') onToolChange('netLabel');
+      else if (k === 's' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'spst' });
+      else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedIds.size > 0) {
+          onChangeDoc({
+            ...doc,
+            components: doc.components.filter((c) => !selectedIds.has(c.id)),
+            wires: doc.wires.filter((w) => !selectedIds.has(w.id))
+          }, true);
+          onSelectIds(new Set());
+        }
+      }
+
+      // Momentary pushbutton key bindings ('1'..'4')
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        for (const c of doc.components) {
+          if (c.type === 'pushbutton' && String(c.params.keyBind ?? '') === e.key) {
+            onSetLiveParam(c.id, 'pressed', 1);
+          }
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === ' ') interactionRef.current.spaceHeld = false;
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        for (const c of doc.components) {
+          if (c.type === 'pushbutton' && String(c.params.keyBind ?? '') === e.key) {
+            onSetLiveParam(c.id, 'pressed', 0);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [doc, selectedIds, onToolChange, onSelectIds, onChangeDoc, fitView, onSetLiveParam]);
+
+  const placeComponentAt = (type: keyof typeof COMPONENT_CATALOG, wx: number, wy: number) => {
+    const cat = COMPONENT_CATALOG[type];
+    const snapped = snapPoint({ x: wx, y: wy });
+    const count = doc.components.filter((c) => c.refDes.startsWith(cat.refPrefix)).length + 1;
+    const newComp: ComponentInstance = {
+      id: `${type}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      refDes: `${cat.refPrefix}${count}`,
+      type,
+      x: snapped.x,
+      y: snapped.y,
+      rotation: 0,
+      params: { ...cat.defaultParams },
+      modelPreset: cat.defaultPreset,
+      tolerance: 0.05,
+      ratings: cat.defaultRatings ? { ...cat.defaultRatings } : undefined
+    };
+    onChangeDoc({ ...doc, components: [...doc.components, newComp] }, true);
+    onSelectIds(new Set([newComp.id]));
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    canvas.setPointerCapture(e.pointerId);
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const world = screenToWorld(sx, sy, vpRef.current);
+    const snapped = snapPoint(world);
+
+    // Middle-mouse / Alt / Space / Pan tool
+    if (e.button === 1 || e.button === 2 || e.altKey && tool !== 'select' || tool === 'pan' || interactionRef.current.spaceHeld) {
+      interactionRef.current.panning = true;
+      interactionRef.current.panStart = { x: e.clientX, y: e.clientY };
+      return;
+    }
+
+    if (typeof tool === 'object' && 'place' in tool) {
+      placeComponentAt(tool.place, world.x, world.y);
+      return;
+    }
+
+    if (tool === 'netLabel') {
+      const name = window.prompt('Net label name (e.g. VIN, VOUT, CLK):', 'NET1');
+      if (name && name.trim()) {
+        onChangeDoc({
+          ...doc,
+          netLabels: [...doc.netLabels, { id: `nl_${Date.now().toString(36)}`, name: name.trim(), x: snapped.x, y: snapped.y }]
+        }, true);
+      }
+      onToolChange('select');
+      return;
+    }
+
+    const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+
+    if (tool === 'wire') {
+      const startPt = hit?.kind === 'pin' ? hit.pos : snapped;
+      if (!interactionRef.current.wireStart) {
+        interactionRef.current.wireStart = startPt;
+        interactionRef.current.wirePreview = [startPt, startPt];
+      } else {
+        const pts = buildManhattanPoints(interactionRef.current.wireStart, startPt, interactionRef.current.wireFlip);
+        if (pts.length >= 2 && (pts[0].x !== pts[pts.length - 1].x || pts[0].y !== pts[pts.length - 1].y)) {
+          onChangeDoc({
+            ...doc,
+            wires: [...doc.wires, { id: `w_${Date.now().toString(36)}`, points: pts }]
+          }, true);
+        }
+        interactionRef.current.wireStart = null;
+        interactionRef.current.wirePreview = undefined;
+      }
+      return;
+    }
+
+    if (tool === 'delete') {
+      if (hit?.kind === 'component') {
+        onChangeDoc({ ...doc, components: doc.components.filter((c) => c.id !== hit.id) }, true);
+      } else if (hit?.kind === 'wire') {
+        onChangeDoc({ ...doc, wires: doc.wires.filter((w) => w.id !== hit.id) }, true);
+      }
+      return;
+    }
+
+    if (tool === 'probe') {
+      if (hit?.kind === 'wire' && compiled) {
+        const nName = compiled.nodeNames[hit.nodeId] ?? 'GND';
+        interactionRef.current.probeDragStartNode = nName;
+      } else if (hit?.kind === 'component') {
+        onAddProbe(e.altKey ? 'power' : 'current', hit.id);
+      }
+      return;
+    }
+
+    // Select / Interact mode
+    if (hit?.kind === 'component') {
+      const comp = doc.components.find((c) => c.id === hit.id);
+      if (comp) {
+        if (e.altKey) {
+          onAddProbe('power', comp.id);
+        } else if (comp.type === 'spst' || comp.type === 'spdt' || comp.type === 'dpdt' || comp.type === 'logicInput') {
+          onToggleLiveSwitch(comp.id);
+        } else if (comp.type === 'pushbutton') {
+          onSetLiveParam(comp.id, 'pressed', 1);
+        }
+        onSelectIds(new Set([comp.id]));
+        interactionRef.current.draggingCompId = comp.id;
+      }
+    } else if (hit?.kind === 'wire') {
+      onSelectIds(new Set([hit.id]));
+      if (compiled && hit.nodeId > 0) {
+        interactionRef.current.probeDragStartNode = compiled.nodeNames[hit.nodeId] ?? null;
+      }
+    } else if (hit?.kind === 'pin') {
+      // Quick-start wire from pin!
+      interactionRef.current.wireStart = hit.pos;
+      interactionRef.current.wirePreview = [hit.pos, hit.pos];
+    } else {
+      onSelectIds(new Set());
+      interactionRef.current.marqueeStart = world;
+      interactionRef.current.marqueeRect = { x: world.x, y: world.y, w: 0, h: 0 };
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const world = screenToWorld(sx, sy, vpRef.current);
+
+    if (interactionRef.current.panning) {
+      vpRef.current.panX += e.clientX - interactionRef.current.panStart.x;
+      vpRef.current.panY += e.clientY - interactionRef.current.panStart.y;
+      interactionRef.current.panStart = { x: e.clientX, y: e.clientY };
+      interactionRef.current.gridDirty = true;
+      return;
+    }
+
+    if (interactionRef.current.wireStart) {
+      const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+      const endPt = hit?.kind === 'pin' ? hit.pos : snapPoint(world);
+      interactionRef.current.wirePreview = buildManhattanPoints(
+        interactionRef.current.wireStart,
+        endPt,
+        interactionRef.current.wireFlip
+      );
+      return;
+    }
+
+    if (interactionRef.current.draggingCompId) {
+      const next = moveComponentPreservingWires(doc, interactionRef.current.draggingCompId, world.x, world.y);
+      if (next !== doc) onChangeDoc(next, false);
+      return;
+    }
+
+    if (interactionRef.current.marqueeStart) {
+      const s = interactionRef.current.marqueeStart;
+      interactionRef.current.marqueeRect = {
+        x: Math.min(s.x, world.x),
+        y: Math.min(s.y, world.y),
+        w: Math.abs(world.x - s.x),
+        h: Math.abs(world.y - s.y)
+      };
+      return;
+    }
+
+    const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+    interactionRef.current.hoveredCompId = hit?.kind === 'component' ? hit.id : null;
+    interactionRef.current.hoveredNodeId = hit?.kind === 'wire' ? hit.nodeId : null;
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current;
+    if (canvas?.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+
+    // Release momentary pushbuttons
+    for (const c of doc.components) {
+      if (c.type === 'pushbutton' && Number(c.params.pressed ?? 0) === 1) {
+        onSetLiveParam(c.id, 'pressed', 0);
+      }
+    }
+
+    if (interactionRef.current.panning) {
+      interactionRef.current.panning = false;
+      return;
+    }
+
+    if (interactionRef.current.draggingCompId) {
+      interactionRef.current.draggingCompId = null;
+      onChangeDoc(doc, true);
+      return;
+    }
+
+    // Complete pin-started wire drag
+    if (tool === 'select' && interactionRef.current.wireStart && interactionRef.current.wirePreview) {
+      const pts = interactionRef.current.wirePreview;
+      if (pts.length >= 2 && (pts[0].x !== pts[pts.length - 1].x || pts[0].y !== pts[pts.length - 1].y)) {
+        onChangeDoc({
+          ...doc,
+          wires: [...doc.wires, { id: `w_${Date.now().toString(36)}`, points: pts }]
+        }, true);
+      }
+      interactionRef.current.wireStart = null;
+      interactionRef.current.wirePreview = undefined;
+      return;
+    }
+
+    // Complete LTspice probe click/drag
+    if (interactionRef.current.probeDragStartNode && canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
+      const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+      const startName = interactionRef.current.probeDragStartNode;
+      interactionRef.current.probeDragStartNode = null;
+      if (hit?.kind === 'wire' && compiled) {
+        const endName = compiled.nodeNames[hit.nodeId] ?? 'GND';
+        if (endName !== startName) onAddProbe('diff', startName, endName);
+        else if (tool === 'probe') onAddProbe('voltage', startName);
+      } else if (tool === 'probe') {
+        onAddProbe('voltage', startName);
+      }
+      return;
+    }
+
+    if (interactionRef.current.marqueeRect) {
+      const r = interactionRef.current.marqueeRect;
+      const sel = new Set<string>();
+      for (const c of doc.components) {
+        if (c.x >= r.x && c.x <= r.x + r.w && c.y >= r.y && c.y <= r.y + r.h) sel.add(c.id);
+      }
+      onSelectIds(sel);
+      interactionRef.current.marqueeStart = null;
+      interactionRef.current.marqueeRect = null;
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    const oldZoom = vpRef.current.zoom;
+    const newZoom = Math.max(0.32, Math.min(2.8, oldZoom * factor));
+    vpRef.current.panX = sx - ((sx - vpRef.current.panX) / oldZoom) * newZoom;
+    vpRef.current.panY = sy - ((sy - vpRef.current.panY) / oldZoom) * newZoom;
+    vpRef.current.zoom = newZoom;
+    setZoomPct(Math.round(newZoom * 100));
+    interactionRef.current.gridDirty = true;
+  };
+
+  const interactiveComps = doc.components.filter((c) => COMPONENT_CATALOG[c.type].interactiveControl);
+  const cmdMatches = Object.values(COMPONENT_CATALOG).filter((e) => {
+    const q = cmdQuery.trim().toLowerCase();
+    return !q || e.name.toLowerCase().includes(q) || e.shortName.toLowerCase().includes(q);
+  });
+
+  return (
+    <div className="canvas-pane">
+      <canvas ref={gridCanvasRef} className="canvas-layer" aria-hidden="true" />
+      <canvas
+        ref={activeCanvasRef}
+        className="canvas-layer"
+        style={{ cursor: tool === 'pan' ? 'grab' : tool === 'wire' || tool === 'probe' ? 'crosshair' : 'default' }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onWheel={handleWheel}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+
+      {/* Top HUD */}
+      <div className="canvas-hud-top">
+        <div className="canvas-hud-banner">
+          <button type="button" className="btn" aria-pressed={showVoltages} onClick={() => setShowVoltages((v) => !v)}>
+            Volts
+          </button>
+          <button type="button" className="btn" aria-pressed={showCurrentDots} onClick={() => setShowCurrentDots((v) => !v)}>
+            Current Dots
+          </button>
+          <button type="button" className="btn" aria-pressed={showPowerHeatmap} onClick={() => setShowPowerHeatmap((v) => !v)}>
+            Power
+          </button>
+          <button type="button" className="btn" aria-pressed={showOpOverlays} onClick={onToggleOpOverlays}>
+            .op Labels
+          </button>
+          <button type="button" className="btn" aria-pressed={colorblindSafe} onClick={() => setColorblindSafe((v) => !v)} title="Blue/Orange colorblind LUT">
+            CB
+          </button>
+        </div>
+
+        <div className="canvas-hud-banner">
+          <span className="canvas-hover-readout">{hoverText}</span>
+          <span className="badge badge-accent mono">{formatSiValue(engine.store.simTime, 's', 3)}</span>
+        </div>
+      </div>
+
+      {/* Bottom HUD */}
+      <div className="canvas-hud-bottom">
+        {interactiveComps.length > 0 ? (
+          <div className="quick-controls-strip" aria-label="Pinned Live Bench Controls">
+            {interactiveComps.slice(0, 6).map((c) => {
+              if (c.type === 'spst' || c.type === 'spdt' || c.type === 'logicInput') {
+                const active = Number(c.params.closed ?? c.params.position ?? c.params.state ?? 0) === 1;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="btn"
+                    aria-pressed={active}
+                    onClick={() => onToggleLiveSwitch(c.id)}
+                  >
+                    {c.refDes}: {active ? 'ON' : 'OFF'}
+                  </button>
+                );
+              }
+              if (c.type === 'dipSwitch4') {
+                const mask = Number(c.params.mask ?? 0) | 0;
+                return (
+                  <div key={c.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <span className="mono" style={{ fontSize: 11 }}>{c.refDes}:</span>
+                    {[3, 2, 1, 0].map((bit) => {
+                      const on = ((mask >> bit) & 1) === 1;
+                      return (
+                        <button
+                          key={bit}
+                          type="button"
+                          className="btn"
+                          style={{ minInlineSize: 24, minBlockSize: 24, padding: '0 4px', fontSize: 11 }}
+                          aria-pressed={on}
+                          onClick={() => onSetLiveParam(c.id, 'mask', mask ^ (1 << bit))}
+                        >
+                          {on ? '1' : '0'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              }
+              if (c.type === 'potentiometer') {
+                return (
+                  <label key={c.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                    <span className="mono">{c.refDes}</span>
+                    <input
+                      type="range"
+                      min={0.01}
+                      max={0.99}
+                      step={0.01}
+                      style={{ width: 68 }}
+                      value={Number(c.params.position ?? 0.5)}
+                      onChange={(e) => onSetLiveParam(c.id, 'position', Number(e.target.value))}
+                    />
+                  </label>
+                );
+              }
+              if (c.type === 'benchPsu') {
+                return (
+                  <label key={c.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                    <span className="mono">{c.refDes} V</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={24}
+                      step={0.25}
+                      style={{ width: 72 }}
+                      value={Number(c.params.voltage ?? 5)}
+                      onChange={(e) => onSetLiveParam(c.id, 'voltage', Number(e.target.value))}
+                    />
+                    <span className="mono">{c.params.voltage}V</span>
+                  </label>
+                );
+              }
+              return null;
+            })}
+          </div>
+        ) : (
+          <div className="canvas-hint-chip">
+            Press <kbd className="rail-hotkey">/</kbd> to quick-place parts · Drag pin to wire
+          </div>
+        )}
+
+        <div className="zoom-cluster">
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={() => {
+              vpRef.current.zoom = Math.max(0.32, vpRef.current.zoom / 1.2);
+              setZoomPct(Math.round(vpRef.current.zoom * 100));
+              interactionRef.current.gridDirty = true;
+            }}
+          >
+            −
+          </button>
+          <span className="zoom-pct">{zoomPct}%</span>
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={() => {
+              vpRef.current.zoom = Math.min(2.8, vpRef.current.zoom * 1.2);
+              setZoomPct(Math.round(vpRef.current.zoom * 100));
+              interactionRef.current.gridDirty = true;
+            }}
+          >
+            +
+          </button>
+          <button type="button" className="btn" onClick={fitView}>Fit</button>
+        </div>
+      </div>
+
+      {/* Fuzzy Command Palette (/) */}
+      {cmdOpen && (
+        <div className="cmd-palette-backdrop" onClick={() => setCmdOpen(false)}>
+          <div className="cmd-palette" onClick={(e) => e.stopPropagation()}>
+            <input
+              autoFocus
+              type="text"
+              className="cmd-palette-input"
+              placeholder="Search component to place (e.g. 7447, TL072, RF Port, Resistor)..."
+              value={cmdQuery}
+              onChange={(e) => setCmdQuery(e.target.value)}
+            />
+            <div className="cmd-palette-list">
+              {cmdMatches.slice(0, 14).map((m) => (
+                <button
+                  key={m.type}
+                  type="button"
+                  className="cmd-palette-item"
+                  onClick={() => {
+                    onToolChange({ place: m.type });
+                    setCmdOpen(false);
+                  }}
+                >
+                  <span>{m.name}</span>
+                  <span className="rail-hotkey">{m.shortName}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

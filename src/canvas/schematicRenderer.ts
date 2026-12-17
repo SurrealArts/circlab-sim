@@ -1,0 +1,386 @@
+import { CompiledCircuit } from '../engine/compiler/topology';
+import { getComponentPins, getPinWorldPos } from '../engine/model/subcircuit';
+import type { CircuitDocument, Point } from '../engine/model/types';
+import { formatSiValue } from '../engine/utils/si';
+import type { SimStore } from '../store/simStore';
+import { powerToColor, voltageToColor, type CanvasTheme } from './colors';
+import { findWireJunctions, GRID_SIZE } from './router';
+import { drawComponentSymbol, formatComponentSubtitle, getComponentBounds } from './symbols';
+
+export interface Viewport {
+  panX: number;
+  panY: number;
+  zoom: number;
+}
+
+export interface RenderOptions {
+  selectedIds: Set<string>;
+  hoveredCompId: string | null;
+  hoveredNodeId: number | null;
+  showVoltages: boolean;
+  showCurrentDots: boolean;
+  showPowerHeatmap: boolean;
+  showOpOverlays: boolean;
+  colorblindSafe: boolean;
+  wirePreview?: Point[];
+  marqueeRect?: { x: number; y: number; w: number; h: number } | null;
+  pulsePin?: { x: number; y: number; untilMs: number } | null;
+}
+
+export function screenToWorld(sx: number, sy: number, vp: Viewport): Point {
+  return {
+    x: (sx - vp.panX) / vp.zoom,
+    y: (sy - vp.panY) / vp.zoom
+  };
+}
+
+/** Layer 0: Draws blueprint dot + major 160px gridlines (redrawn only on pan/zoom/resize/theme). */
+export function renderGridLayer(
+  canvas: HTMLCanvasElement,
+  vp: Viewport,
+  theme: CanvasTheme
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = theme.bgCanvas;
+  ctx.fillRect(0, 0, w, h);
+
+  const minor = GRID_SIZE * vp.zoom;
+  const major = GRID_SIZE * 5 * vp.zoom;
+
+  // Major gridlines
+  ctx.strokeStyle = theme.gridLine;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  const startMajX = ((vp.panX % major) + major) % major;
+  const startMajY = ((vp.panY % major) + major) % major;
+  for (let x = startMajX; x < w; x += major) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+  }
+  for (let y = startMajY; y < h; y += major) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+
+  // Minor grid dots when zoom isn't tiny
+  if (minor >= 7) {
+    ctx.fillStyle = theme.gridDot;
+    const startX = ((vp.panX % minor) + minor) % minor;
+    const startY = ((vp.panY % minor) + minor) % minor;
+    for (let x = startX; x < w; x += minor) {
+      for (let y = startY; y < h; y += minor) {
+        ctx.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
+      }
+    }
+  }
+}
+
+/** Layer 1: Draws wires, animated current dots, components, probes, and .op overlays at 60fps. */
+export function renderActiveLayer(
+  canvas: HTMLCanvasElement,
+  doc: CircuitDocument,
+  compiled: CompiledCircuit | undefined,
+  store: SimStore,
+  vp: Viewport,
+  theme: CanvasTheme,
+  opts: RenderOptions
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.save();
+  ctx.translate(vp.panX, vp.panY);
+  ctx.scale(vp.zoom, vp.zoom);
+
+  // 1. Draw Wires with voltage coloring
+  const wireSegs = compiled?.wireSegments ?? [];
+  let segCursor = 0;
+
+  for (const wire of doc.wires) {
+    const isSel = opts.selectedIds.has(wire.id);
+    for (let i = 0; i + 1 < wire.points.length; i++) {
+      const a = wire.points[i];
+      const b = wire.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
+      const segInfo = wireSegs[segCursor];
+      const nid = segInfo?.nodeId ?? 0;
+      const v = store.nodeVoltages[nid] ?? 0;
+
+      ctx.strokeStyle = isSel
+        ? theme.accent
+        : opts.hoveredNodeId === nid
+          ? theme.accent
+          : opts.showVoltages
+            ? voltageToColor(v, 5, theme.isDark, opts.colorblindSafe)
+            : theme.textPrimary;
+      ctx.lineWidth = isSel ? 3.2 : 2.2;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+
+      // Animated current dots
+      if (opts.showCurrentDots && segCursor < store.wireCurrents.length) {
+        const cur = store.wireCurrents[segCursor];
+        if (Math.abs(cur) > 1e-6) {
+          drawDotsAlongSegment(ctx, a.x, a.y, b.x, b.y, store.wireDotPhases[segCursor], theme.dotCurrent);
+        }
+      }
+      segCursor++;
+    }
+  }
+
+  // 2. Wire junction dots
+  const junctions = findWireJunctions(doc.wires);
+  ctx.fillStyle = theme.textPrimary;
+  for (const j of junctions) {
+    ctx.beginPath();
+    ctx.arc(j.x, j.y, 3.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. Wire routing preview
+  if (opts.wirePreview && opts.wirePreview.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = theme.accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(opts.wirePreview[0].x, opts.wirePreview[0].y);
+    for (let i = 1; i < opts.wirePreview.length; i++) {
+      ctx.lineTo(opts.wirePreview[i].x, opts.wirePreview[i].y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Components
+  for (const comp of doc.components) {
+    const isSel = opts.selectedIds.has(comp.id);
+    const isHover = opts.hoveredCompId === comp.id;
+    const vis = store.visualStates.get(comp.id);
+    let strokeOverride: string | undefined;
+    if (isSel || isHover) strokeOverride = theme.accent;
+    else if (opts.showPowerHeatmap) {
+      const pw = store.componentPowers.get(comp.id) ?? 0;
+      if (pw > 1e-4) strokeOverride = powerToColor(pw, comp.ratings?.maxPowerW ?? 0.25, theme.isDark);
+    }
+
+    drawComponentSymbol(ctx, comp, vis, theme, doc, strokeOverride);
+
+    if (isSel) {
+      const b = getComponentBounds(comp, doc);
+      ctx.save();
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(comp.x - b.w / 2, comp.y - b.h / 2, b.w, b.h);
+      ctx.restore();
+    }
+
+    // Component refDes & value label
+    if (comp.type !== 'ground' && comp.type !== 'noConnect') {
+      const sub = formatComponentSubtitle(comp, doc.params);
+      ctx.font = '600 10.5px var(--font-mono), monospace';
+      ctx.fillStyle = theme.textSecondary;
+      ctx.textAlign = 'center';
+      ctx.fillText(comp.refDes, comp.x, comp.y - 22);
+      if (sub) {
+        ctx.font = '500 10px var(--font-mono), monospace';
+        ctx.fillStyle = theme.textMuted;
+        ctx.fillText(sub, comp.x, comp.y + 30);
+      }
+    }
+
+    // .op overlay badge (current & power)
+    if (opts.showOpOverlays && comp.type !== 'ground' && comp.type !== 'noConnect') {
+      const cur = store.componentCurrents.get(comp.id) ?? 0;
+      const pwr = store.componentPowers.get(comp.id) ?? 0;
+      if (Math.abs(cur) > 1e-7 || pwr > 1e-6) {
+        const txt = `${formatSiValue(cur, 'A', 2)} · ${formatSiValue(pwr, 'W', 2)}`;
+        ctx.font = '600 9.5px var(--font-mono), monospace';
+        ctx.fillStyle = theme.warn;
+        ctx.textAlign = 'center';
+        ctx.fillText(txt, comp.x, comp.y + 41);
+      }
+    }
+
+    // Pin dots when hovered or wiring
+    if (isHover || opts.wirePreview) {
+      const pins = getComponentPins(comp, doc);
+      ctx.fillStyle = theme.accent;
+      for (const p of pins) {
+        const wp = getPinWorldPos(comp, p);
+        ctx.beginPath();
+        ctx.arc(wp.x, wp.y, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // 5. Net Labels & .op Node Voltage Badges
+  for (const nl of doc.netLabels) {
+    const nid = compiled?.coordNodeMap.get(`${Math.round(nl.x)},${Math.round(nl.y)}`) ?? 0;
+    const v = store.nodeVoltages[nid] ?? 0;
+    const labelText = opts.showOpOverlays ? `${nl.name} (${formatSiValue(v, 'V', 3)})` : nl.name;
+    ctx.font = '700 10.5px var(--font-mono), monospace';
+    const tw = ctx.measureText(labelText).width;
+    ctx.fillStyle = theme.surface;
+    ctx.strokeStyle = nl.isGlobalPower ? theme.warn : theme.accent;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(nl.x + 4, nl.y - 16, tw + 10, 15);
+    ctx.strokeRect(nl.x + 4, nl.y - 16, tw + 10, 15);
+    ctx.fillStyle = nl.isGlobalPower ? theme.warn : theme.accent;
+    ctx.textAlign = 'left';
+    ctx.fillText(labelText, nl.x + 9, nl.y - 5);
+    ctx.beginPath();
+    ctx.arc(nl.x, nl.y, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 6. Oscilloscope Probe Badges
+  for (const probe of doc.probes) {
+    const coord = findProbeCoord(probe.targetA, doc, compiled);
+    if (!coord) continue;
+    const chCol = theme.chColors[probe.channel - 1];
+    ctx.fillStyle = chCol;
+    ctx.beginPath();
+    ctx.arc(coord.x, coord.y - 12, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#04131e';
+    ctx.font = '700 9px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`C${probe.channel}`, coord.x, coord.y - 9);
+  }
+
+  // 7. ERC Pulse Marker
+  if (opts.pulsePin && opts.pulsePin.untilMs > performance.now()) {
+    ctx.strokeStyle = theme.danger;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(opts.pulsePin.x, opts.pulsePin.y, 14, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 8. Marquee Rectangle
+  if (opts.marqueeRect) {
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+    ctx.strokeStyle = theme.accent;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(opts.marqueeRect.x, opts.marqueeRect.y, opts.marqueeRect.w, opts.marqueeRect.h);
+    ctx.strokeRect(opts.marqueeRect.x, opts.marqueeRect.y, opts.marqueeRect.w, opts.marqueeRect.h);
+  }
+
+  ctx.restore();
+}
+
+function drawDotsAlongSegment(
+  ctx: CanvasRenderingContext2D,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  phase: number,
+  color: string
+): void {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return;
+  const ux = dx / len;
+  const uy = dy / len;
+  const spacing = 16;
+  ctx.fillStyle = color;
+  for (let d = ((phase % spacing) + spacing) % spacing; d < len; d += spacing) {
+    const px = ax + ux * d;
+    const py = ay + uy * d;
+    ctx.fillRect(px - 1.8, py - 1.8, 3.6, 3.6);
+  }
+}
+
+function findProbeCoord(
+  target: string,
+  doc: CircuitDocument,
+  compiled: CompiledCircuit | undefined
+): Point | null {
+  const nl = doc.netLabels.find((n) => n.name === target);
+  if (nl) return { x: nl.x, y: nl.y };
+  if (compiled) {
+    const targetIdx = compiled.nodeNames.indexOf(target);
+    if (targetIdx > 0) {
+      const seg = compiled.wireSegments.find((s) => s.nodeId === targetIdx);
+      if (seg) return { x: (seg.ax + seg.bx) / 2, y: (seg.ay + seg.by) / 2 };
+    }
+  }
+  const comp = doc.components.find((c) => c.id === target || c.refDes === target);
+  if (comp) return { x: comp.x, y: comp.y };
+  return null;
+}
+
+export function hitTestSchematic(
+  wx: number,
+  wy: number,
+  doc: CircuitDocument,
+  compiled: CompiledCircuit | undefined
+): { kind: 'component'; id: string } | { kind: 'wire'; id: string; nodeId: number } | { kind: 'pin'; compId: string; pinId: string; pos: Point } | null {
+  // Check pins first (8px radius)
+  for (const comp of doc.components) {
+    for (const p of getComponentPins(comp, doc)) {
+      const wp = getPinWorldPos(comp, p);
+      if (Math.hypot(wx - wp.x, wy - wp.y) <= 8) {
+        return { kind: 'pin', compId: comp.id, pinId: p.id, pos: wp };
+      }
+    }
+  }
+  // Check component body AABBs
+  for (let i = doc.components.length - 1; i >= 0; i--) {
+    const comp = doc.components[i];
+    const b = getComponentBounds(comp, doc);
+    if (Math.abs(wx - comp.x) <= b.w / 2 && Math.abs(wy - comp.y) <= b.h / 2) {
+      return { kind: 'component', id: comp.id };
+    }
+  }
+  // Check wires
+  let segCursor = 0;
+  for (const wire of doc.wires) {
+    for (let i = 0; i + 1 < wire.points.length; i++) {
+      const a = wire.points[i];
+      const b = wire.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
+      if (distToSeg(wx, wy, a.x, a.y, b.x, b.y) <= 7) {
+        const nid = compiled?.wireSegments[segCursor]?.nodeId ?? 0;
+        return { kind: 'wire', id: wire.id, nodeId: nid };
+      }
+      segCursor++;
+    }
+  }
+  return null;
+}
+
+function distToSeg(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  if (l2 === 0) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
