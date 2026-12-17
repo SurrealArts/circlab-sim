@@ -1,154 +1,1373 @@
+import { compileTopology } from '../compiler/topology';
 import { getComponentPins, getPinWorldPos } from '../model/subcircuit';
-import type { CircuitDocument, ComponentInstance, Point, WireSegment } from '../model/types';
+import type { CircuitDocument, ComponentInstance, NetLabel, Point, ProbeDef, TuneSliderDef, WireSegment } from '../model/types';
 
 function snap16(v: number): number {
   return Math.round(v / 16) * 16;
 }
 
-function addBridgedComponent(
-  comps: ComponentInstance[],
-  wires: WireSegment[],
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+}
+
+function escapeXml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function nearestLedColor(r: number, g: number, b: number): 'red' | 'green' | 'yellow' | 'blue' | 'white' {
+  if (r > 0.7 && g > 0.7 && b > 0.7) return 'white';
+  if (b > r && b > g) return 'blue';
+  if (r > 0.7 && g > 0.5 && b < 0.4) return 'yellow';
+  if (g >= r && g >= b) return 'green';
+  return 'red';
+}
+
+function mapFalstadWaveform(wf: number): 'sine' | 'square' | 'triangle' | 'saw' | 'pulse' | 'noise' {
+  switch (wf) {
+    case 2: return 'square';
+    case 3: return 'triangle';
+    case 4: return 'saw';
+    case 5: return 'pulse';
+    case 6: return 'noise';
+    default: return 'sine';
+  }
+}
+
+interface ParsedXmlNode {
+  tag: string;
+  attrs: Record<string, string>;
+  children: ParsedXmlNode[];
+}
+
+function parseAttrs(attrText: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([A-Za-z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(attrText)) !== null) {
+    attrs[m[1]] = unescapeXml(unescapeXml(m[2] ?? m[3] ?? ''));
+  }
+  return attrs;
+}
+
+/** Lightweight zero-dependency XML tree parser working identically in Node and Browser. */
+function parseSimpleXml(xml: string): ParsedXmlNode | null {
+  const stripped = xml.replace(/<!--[\s\S]*?-->/g, '').trim();
+  const tagRe = /<\s*(\/?)\s*([A-Za-z_][\w:-]*)([^>]*?)\s*(\/?)\s*>/g;
+  const stack: ParsedXmlNode[] = [];
+  let root: ParsedXmlNode | null = null;
+  let m: RegExpExecArray | null;
+
+  while ((m = tagRe.exec(stripped)) !== null) {
+    const isClose = m[1] === '/';
+    const tag = m[2];
+    const attrStr = m[3] ?? '';
+    const isSelfClose = m[4] === '/';
+
+    if (isClose) {
+      if (stack.length > 0 && stack[stack.length - 1].tag === tag) {
+        stack.pop();
+      }
+      continue;
+    }
+
+    const node: ParsedXmlNode = { tag, attrs: parseAttrs(attrStr), children: [] };
+    if (stack.length > 0) {
+      stack[stack.length - 1].children.push(node);
+    } else if (!root) {
+      root = node;
+    }
+    if (!isSelfClose) {
+      stack.push(node);
+    }
+  }
+
+  return root;
+}
+
+interface ElmRecord {
+  compId?: string;
+  netName?: string;
+  pos?: Point;
+}
+
+interface ImportBuilder {
+  comps: ComponentInstance[];
+  wires: WireSegment[];
+  netLabels: NetLabel[];
+  probes: ProbeDef[];
+  sliders: TuneSliderDef[];
+  elmRecords: ElmRecord[];
+  nextRef: (prefix: string) => string;
+  nextId: (prefix: string) => string;
+  outLabelIdx: number;
+  srcNetIdx: number;
+}
+
+function createImportBuilder(): ImportBuilder {
+  const refCounts = new Map<string, number>();
+  let idSeq = 1;
+  return {
+    comps: [],
+    wires: [],
+    netLabels: [],
+    probes: [],
+    sliders: [],
+    elmRecords: [],
+    outLabelIdx: 1,
+    srcNetIdx: 1,
+    nextRef(prefix: string) {
+      const n = (refCounts.get(prefix) ?? 0) + 1;
+      refCounts.set(prefix, n);
+      return `${prefix}${n}`;
+    },
+    nextId(prefix: string) {
+      return `${prefix}_${idSeq++}`;
+    }
+  };
+}
+
+function bridgePinToCoord(b: ImportBuilder, comp: ComponentInstance, pinIdx: number, target: Point): void {
+  const pins = getComponentPins(comp);
+  const pin = pins[pinIdx];
+  if (!pin) return;
+  const wp = getPinWorldPos(comp, pin);
+  if (wp.x !== target.x || wp.y !== target.y) {
+    b.wires.push({ id: b.nextId('w'), points: [{ x: target.x, y: target.y }, wp] });
+  }
+}
+
+function addTwoPinAligned(
+  b: ImportBuilder,
   comp: ComponentInstance,
   x1: number,
   y1: number,
   x2: number,
   y2: number
-): void {
-  const cx = snap16((x1 + x2) * 0.5);
-  const cy = snap16((y1 + y2) * 0.5);
+): ComponentInstance {
+  comp.x = snap16((x1 + x2) * 0.5);
+  comp.y = snap16((y1 + y2) * 0.5);
   const dx = x2 - x1;
   const dy = y2 - y1;
-  let rot: 0 | 90 | 180 | 270 = 0;
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    rot = dx >= 0 ? 0 : 180;
-  } else {
-    rot = dy >= 0 ? 90 : 270;
-  }
-  comp.x = cx;
-  comp.y = cy;
-  comp.rotation = rot;
-  comps.push(comp);
+  if (Math.abs(dx) >= Math.abs(dy)) comp.rotation = dx >= 0 ? 0 : 180;
+  else comp.rotation = dy >= 0 ? 90 : 270;
+  b.comps.push(comp);
+  bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+  bridgePinToCoord(b, comp, 1, { x: x2, y: y2 });
+  return comp;
+}
 
-  const pins = getComponentPins(comp);
-  if (pins.length >= 2) {
-    const p0 = getPinWorldPos(comp, pins[0]);
-    const p1 = getPinWorldPos(comp, pins[1]);
-    if (p0.x !== x1 || p0.y !== y1) {
-      wires.push({ id: `w_${comp.id}_a`, points: [{ x: x1, y: y1 }, p0] });
+function addThreePinBasis(
+  _b: ImportBuilder,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  offset: number,
+  swapTopBottom: boolean
+): { pMinus: Point; pPlus: Point; pOut: Point; rot: 0 | 90 | 180 | 270; mirrorY: boolean; flipX: boolean } {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const dn = Math.max(1, Math.hypot(dx, dy));
+  const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+  // Upward perpendicular normal matching CircuitJS1 `calcLeads` / `interpPoint2`
+  const nx = dy / dn;
+  const ny = -dx / dn;
+  const hs = (swapTopBottom ? -1 : 1) * offset * dsign;
+  const pMinus = { x: snap16(x1 + hs * nx), y: snap16(y1 + hs * ny) };
+  const pPlus = { x: snap16(x1 - hs * nx), y: snap16(y1 - hs * ny) };
+  const pOut = { x: x2, y: y2 };
+
+  let rot: 0 | 90 | 180 | 270 = 0;
+  if (Math.abs(dx) >= Math.abs(dy)) rot = dx >= 0 ? 0 : 180;
+  else rot = dy >= 0 ? 90 : 270;
+
+  // In circlab unmirrored opamp (rot=0): vp (+) is top (dy=-16), vn (-) is bottom (dy=+16)
+  // In Falstad right-facing without FLAG_SWAP: (-) is top, (+) is bottom -> mirrorY=true!
+  const mirrorY = !swapTopBottom && rot === 0 ? true : (swapTopBottom && rot === 180 ? true : false);
+  return { pMinus, pPlus, pOut, rot, mirrorY, flipX: false };
+}
+
+interface RawElement {
+  code: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  flags: number;
+  attrs: Record<string, string>;
+  tokens: string[];
+}
+
+function ingestElement(b: ImportBuilder, el: RawElement): void {
+  const { code, x1, y1, x2, y2, flags, attrs, tokens } = el;
+  const getNum = (attrName: string, tokIdx: number, fallback: number): number => {
+    if (attrs[attrName] !== undefined) {
+      const v = Number(attrs[attrName]);
+      if (Number.isFinite(v)) return v;
     }
-    if (p1.x !== x2 || p1.y !== y2) {
-      wires.push({ id: `w_${comp.id}_b`, points: [{ x: x2, y: y2 }, p1] });
+    if (tokens[tokIdx] !== undefined) {
+      const v = Number(tokens[tokIdx]);
+      if (Number.isFinite(v)) return v;
     }
+    return fallback;
+  };
+  const getStr = (attrName: string, tokIdx: number, fallback = ''): string => {
+    if (attrs[attrName] !== undefined) return attrs[attrName];
+    if (tokens[tokIdx] !== undefined) return tokens[tokIdx];
+    return fallback;
+  };
+
+  let rec: ElmRecord = {};
+
+  switch (code) {
+    case 'w': {
+      if (x1 !== x2 || y1 !== y2) {
+        b.wires.push({ id: b.nextId('w'), points: [{ x: x1, y: y1 }, { x: x2, y: y2 }] });
+      }
+      rec = { pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'g': {
+      const comp: ComponentInstance = {
+        id: b.nextId('gnd'),
+        refDes: b.nextRef('GND'),
+        type: 'ground',
+        x: x1,
+        y: y1 + 16,
+        rotation: 0,
+        params: {}
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, netName: 'GND', pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'r': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('r'), refDes: b.nextRef('R'), type: 'resistor', x: 0, y: 0, rotation: 0, params: { resistance: getNum('r', 0, 1000) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'c': {
+      const c = addTwoPinAligned(
+        b,
+        {
+          id: b.nextId('c'),
+          refDes: b.nextRef('C'),
+          type: 'capacitor',
+          x: 0,
+          y: 0,
+          rotation: 0,
+          params: {
+            capacitance: getNum('c', 0, 1e-6),
+            initialV: getNum('iv', 2, 0),
+            esr: getNum('sr', 3, 0)
+          }
+        },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '209':
+    case 'pc': {
+      const c = addTwoPinAligned(
+        b,
+        {
+          id: b.nextId('pc'),
+          refDes: b.nextRef('C'),
+          type: 'polCapacitor',
+          x: 0,
+          y: 0,
+          rotation: 0,
+          params: { capacitance: getNum('c', 0, 100e-6), esr: getNum('sr', 2, 0.1), initialV: getNum('iv', 1, 0) }
+        },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'l': {
+      const c = addTwoPinAligned(
+        b,
+        {
+          id: b.nextId('l'),
+          refDes: b.nextRef('L'),
+          type: 'inductor',
+          x: 0,
+          y: 0,
+          rotation: 0,
+          params: { inductance: getNum('l', 0, 1), rSeries: getNum('sr', 3, 0.01) }
+        },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'd': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('d'), refDes: b.nextRef('D'), type: 'diode', x: 0, y: 0, rotation: 0, params: { is: 2.52e-9, n: 1.752, rs: 0.568 } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'z': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('z'), refDes: b.nextRef('DZ'), type: 'zener', x: 0, y: 0, rotation: 0, params: { bv: getNum('zvoltage', 0, 5.1) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '162':
+    case 'LED': {
+      const r = getNum('cr', 0, 1);
+      const g = getNum('cg', 1, 0);
+      const bl = getNum('cb', 2, 0);
+      const color = nearestLedColor(r, g, bl);
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('led'), refDes: b.nextRef('D'), type: 'led', x: 0, y: 0, rotation: 0, params: { color, maxCurrent: Math.max(0.02, getNum('mbc', 3, 0.035)) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 's': {
+      const pRaw = getStr('p', 0, '0').toLowerCase();
+      const isOpen = pRaw === 'true' || pRaw === '1';
+      const closed = isOpen ? 0 : 1;
+      const mom = getStr('mm', 1, 'false').toLowerCase() === 'true';
+      const comp: ComponentInstance = mom
+        ? { id: b.nextId('pb'), refDes: b.nextRef('PB'), type: 'pushbutton', x: 0, y: 0, rotation: 0, params: { pressed: closed } }
+        : { id: b.nextId('sw'), refDes: b.nextRef('SW'), type: 'spst', x: 0, y: 0, rotation: 0, params: { closed } };
+      const c = addTwoPinAligned(b, comp, x1, y1, x2, y2);
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'S': {
+      const pRaw = getStr('p', 0, '0').toLowerCase();
+      const pos = pRaw === 'true' || pRaw === '1' ? 1 : 0;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dn = Math.max(1, Math.hypot(dx, dy));
+      const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+      const nx = dy / dn;
+      const ny = -dx / dn;
+      const hs = 16 * dsign * ((flags & 8) ? -1 : 1);
+      const pT0 = { x: snap16(x2 + hs * nx), y: snap16(y2 + hs * ny) };
+      const pT1 = { x: snap16(x2 - hs * nx), y: snap16(y2 - hs * ny) };
+      const rot: 0 | 90 | 180 | 270 = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : 180) : (dy >= 0 ? 90 : 270);
+      const comp: ComponentInstance = {
+        id: b.nextId('spdt'),
+        refDes: b.nextRef('SW'),
+        type: 'spdt',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: rot,
+        params: { position: pos }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, 1, pT0);
+      bridgePinToCoord(b, comp, 2, pT1);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'v': {
+      // 2-post source: (-)=(x1,y1), (+)=(x2,y2)
+      const wf = getNum('wf', 0, 0);
+      const freq = getNum('fr', 1, 40);
+      const maxv = getNum('maxv', 2, 5);
+      const bias = getNum('bias', 3, 0);
+      const phaseDeg = (getNum('phaseShift', 4, 0) * 180) / Math.PI + ((flags & 2) ? 90 : 0);
+      const duty = getNum('dutyCycle', 5, 0.5);
+      const isAc = wf !== 0;
+
+      const comp: ComponentInstance = isAc
+        ? {
+            id: b.nextId('v'),
+            refDes: b.nextRef('V'),
+            type: 'acSource',
+            x: snap16((x1 + x2) * 0.5),
+            y: snap16((y1 + y2) * 0.5),
+            rotation: 0,
+            params: { waveform: mapFalstadWaveform(wf), amplitude: maxv, freq, dcOffset: bias, phaseDeg, duty, acMag: 1 }
+          }
+        : {
+            id: b.nextId('v'),
+            refDes: b.nextRef('V'),
+            type: 'dcVoltage',
+            x: snap16((x1 + x2) * 0.5),
+            y: snap16((y1 + y2) * 0.5),
+            rotation: 0,
+            params: { voltage: maxv + bias }
+          };
+
+      if (Math.abs(y2 - y1) >= Math.abs(x2 - x1)) comp.rotation = y2 < y1 ? 0 : 180;
+      else comp.rotation = x2 > x1 ? 90 : 270;
+
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x2, y: y2 }); // '+'
+      bridgePinToCoord(b, comp, 1, { x: x1, y: y1 }); // '-'
+
+      const netName = `VIN${b.srcNetIdx++}`;
+      b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x2, y: y2 });
+      rec = { compId: comp.id, netName, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case 'R': {
+      // 1-post ONLY at (x1, y1)! Never wire (x2, y2).
+      const wf = getNum('wf', 0, 0);
+      const freq = getNum('fr', 1, 40);
+      const maxv = getNum('maxv', 2, 5);
+      const bias = getNum('bias', 3, 0);
+      const duty = getNum('dutyCycle', 5, 0.5);
+
+      if (wf === 0) {
+        const vTotal = maxv + bias;
+        const railName = Math.abs(vTotal - 5) < 1e-6 ? 'VCC' : `${vTotal}V`;
+        const comp: ComponentInstance = {
+          id: b.nextId('pwr'),
+          refDes: b.nextRef('PWR'),
+          type: 'powerRail',
+          x: x1,
+          y: y1 - 16, // pin is at (0, +16)
+          rotation: 0,
+          params: { voltage: vTotal, name: railName }
+        };
+        b.comps.push(comp);
+        rec = { compId: comp.id, netName: railName, pos: { x: x1, y: y1 } };
+      } else if (wf === 2 && (flags & 1)) {
+        const comp: ComponentInstance = {
+          id: b.nextId('clk'),
+          refDes: b.nextRef('CLK'),
+          type: 'clock',
+          x: x1 - 16,
+          y: y1, // pin at (+16, 0)
+          rotation: 0,
+          params: { freq, vHigh: maxv + bias, vLow: bias - maxv, duty }
+        };
+        b.comps.push(comp);
+        const netName = `CLK_${comp.refDes}`;
+        b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
+        rec = { compId: comp.id, netName, pos: { x: x1, y: y1 } };
+      } else {
+        const comp: ComponentInstance = {
+          id: b.nextId('vac'),
+          refDes: b.nextRef('V'),
+          type: 'acSource',
+          x: x1,
+          y: y1 + 32,
+          rotation: 0,
+          params: { waveform: mapFalstadWaveform(wf), amplitude: maxv, freq, dcOffset: bias, duty, acMag: 1 }
+        };
+        const gnd: ComponentInstance = {
+          id: b.nextId('gnd'),
+          refDes: b.nextRef('GND'),
+          type: 'ground',
+          x: x1,
+          y: y1 + 80,
+          rotation: 0,
+          params: {}
+        };
+        b.comps.push(comp, gnd);
+        const netName = `VIN${b.srcNetIdx++}`;
+        b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
+        rec = { compId: comp.id, netName, pos: { x: x1, y: y1 } };
+      }
+      break;
+    }
+
+    case 'i': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('i'), refDes: b.nextRef('I'), type: 'currentSource', x: 0, y: 0, rotation: 0, params: { current: getNum('c', 0, 0.01) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'a': {
+      // CircuitJS1 Op-Amp: f&1=FLAG_SWAP, f&2=FLAG_SMALL (8px vs 16px)
+      const opH = (flags & 2) ? 8 : 16;
+      const swap = (flags & 1) !== 0;
+      const geom = addThreePinBasis(b, x1, y1, x2, y2, opH, swap);
+      const ma = getNum('ma', 0, 15);
+      const mi = getNum('mi', 1, -15);
+      const ga = getNum('ga', 2, 100000);
+      const gbw = getNum('gbw', 3, 1e10);
+      const comp: ComponentInstance = {
+        id: b.nextId('opamp'),
+        refDes: b.nextRef('U'),
+        type: 'opamp',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: geom.rot,
+        mirrorY: geom.mirrorY,
+        params: {
+          ideal: gbw >= 1e9 ? 1 : 0,
+          aol: ga,
+          gbw: gbw >= 1e9 ? 3e6 : gbw,
+          slewRate: 13e6,
+          vPlus: ma,
+          vMinus: mi
+        }
+      };
+      b.comps.push(comp);
+      // circlab pins: 0=vp (+), 1=vn (-), 2=out
+      bridgePinToCoord(b, comp, 0, geom.pPlus);
+      bridgePinToCoord(b, comp, 1, geom.pMinus);
+      bridgePinToCoord(b, comp, 2, geom.pOut);
+      rec = { compId: comp.id, pos: geom.pOut };
+      break;
+    }
+
+    case 't': {
+      const pn = getNum('pn', 0, 1);
+      const isPnp = pn < 0;
+      const bf = Math.max(10, getNum('be', 3, 100));
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dn = Math.max(1, Math.hypot(dx, dy));
+      const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+      const hs2 = 16 * dsign * ((flags & 1) ? -1 : 1) * (isPnp ? -1 : 1);
+      const nx = dy / dn;
+      const ny = -dx / dn;
+      const pC = { x: snap16(x2 + hs2 * nx), y: snap16(y2 + hs2 * ny) };
+      const pE = { x: snap16(x2 - hs2 * nx), y: snap16(y2 - hs2 * ny) };
+      const rot: 0 | 90 | 180 | 270 = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : 180) : (dy >= 0 ? 90 : 270);
+      const comp: ComponentInstance = {
+        id: b.nextId('q'),
+        refDes: b.nextRef('Q'),
+        type: isPnp ? 'pnp' : 'npn',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: rot,
+        params: { bf }
+      };
+      b.comps.push(comp);
+      // npn pins: [B, C, E]; pnp pins: [B, E, C]
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, isPnp ? 2 : 1, pC);
+      bridgePinToCoord(b, comp, isPnp ? 1 : 2, pE);
+      rec = { compId: comp.id, pos: pC };
+      break;
+    }
+
+    case 'f':
+    case 'j': {
+      const isP = (flags & 1) !== 0;
+      const type = code === 'j' ? 'njfet' : isP ? 'pmos' : 'nmos';
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dn = Math.max(1, Math.hypot(dx, dy));
+      const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+      const hs2 = 16 * dsign * ((flags & 8) ? -1 : 1);
+      const nx = dy / dn;
+      const ny = -dx / dn;
+      const pTop = { x: snap16(x2 + hs2 * nx), y: snap16(y2 + hs2 * ny) };
+      const pBot = { x: snap16(x2 - hs2 * nx), y: snap16(y2 - hs2 * ny) };
+      const rot: 0 | 90 | 180 | 270 = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : 180) : (dy >= 0 ? 90 : 270);
+      const vt = getNum('vt', 0, code === 'j' ? -1.8 : isP ? -2.2 : 2.1);
+      const beta = getNum('be', 1, code === 'j' ? 1.3e-3 : 0.35);
+      const comp: ComponentInstance = {
+        id: b.nextId('m'),
+        refDes: b.nextRef(code === 'j' ? 'J' : 'M'),
+        type,
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: rot,
+        params: code === 'j' ? { vto: vt, beta } : { vth: vt, kp: beta }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, 1, pTop);
+      bridgePinToCoord(b, comp, 2, pBot);
+      rec = { compId: comp.id, pos: pTop };
+      break;
+    }
+
+    case 'O': {
+      // 1-post voltage output marker at (x1, y1)
+      const netName = b.outLabelIdx === 1 ? 'OUT' : `OUT${b.outLabelIdx}`;
+      b.outLabelIdx++;
+      b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
+      rec = { netName, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '207':
+    case 'ln': {
+      const name = (getStr('te', 0, 'NET') || 'NET').trim();
+      b.netLabels.push({ id: b.nextId('nl'), name, x: x1, y: y1 });
+      rec = { netName: name, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'p': {
+      const nA = `PRB_${b.outLabelIdx}P`;
+      const nB = `PRB_${b.outLabelIdx}N`;
+      b.outLabelIdx++;
+      b.netLabels.push(
+        { id: b.nextId('nl'), name: nA, x: x1, y: y1 },
+        { id: b.nextId('nl'), name: nB, x: x2, y: y2 }
+      );
+      if (b.probes.length < 4) {
+        const ch = (b.probes.length + 1) as 1 | 2 | 3 | 4;
+        b.probes.push({ id: b.nextId('pr'), channel: ch, kind: 'diff', targetA: nA, targetB: nB, label: getStr('lb', 3, `V(${nA},${nB})`) });
+      }
+      rec = { netName: nA, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '174':
+    case 'pt': {
+      const ma = getNum('ma', 0, 10000);
+      const po = getNum('po', 1, 0.5);
+      const comp: ComponentInstance = {
+        id: b.nextId('pot'),
+        refDes: b.nextRef('RV'),
+        type: 'potentiometer',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: Math.abs(x2 - x1) >= Math.abs(y2 - y1) ? 0 : 90,
+        params: { resistance: ma, position: po }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, 1, { x: x2, y: y2 });
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '181':
+    case 'Lamp': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('la'), refDes: b.nextRef('LA'), type: 'lamp', x: 0, y: 0, rotation: 0, params: { nomPower: getNum('np', 1, 1.2), nomVoltage: getNum('nv', 2, 12) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '404':
+    case 'Fuse': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('f'), refDes: b.nextRef('F'), type: 'fuse', x: 0, y: 0, rotation: 0, params: { ratingA: getNum('ma', 0, 0.5), resistance: getNum('r', 1, 0.05) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '374':
+    case 'LDR': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('ldr'), refDes: b.nextRef('LDR'), type: 'ldr', x: 0, y: 0, rotation: 0, params: { lux: 300 } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '350':
+    case 'ThermistorNTC': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('ntc'), refDes: b.nextRef('TH'), type: 'ntc', x: 0, y: 0, rotation: 0, params: { tempC: 25 } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '412':
+    case 'cr': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('xtal'), refDes: b.nextRef('Y'), type: 'crystal', x: 0, y: 0, rotation: 0, params: { freq: getNum('fr', 0, 4e6) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'L': {
+      const pRaw = getStr('p', 0, 'false').toLowerCase();
+      const state = pRaw === 'true' || pRaw === '1' ? 1 : 0;
+      const comp: ComponentInstance = {
+        id: b.nextId('in'),
+        refDes: b.nextRef('IN'),
+        type: 'logicInput',
+        x: x1 - 16,
+        y: y1,
+        rotation: 0,
+        params: { state, vHigh: getNum('hi', 2, 5), vLow: getNum('lo', 3, 0) }
+      };
+      b.comps.push(comp);
+      const netName = `IN_${comp.refDes}`;
+      b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
+      rec = { compId: comp.id, netName, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'M': {
+      const comp: ComponentInstance = {
+        id: b.nextId('out'),
+        refDes: b.nextRef('OUT'),
+        type: 'logicOutput',
+        x: x1 + 16,
+        y: y1,
+        rotation: 0,
+        params: { vThresh: getNum('th', 0, 2.5) }
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case 'I': {
+      const comp: ComponentInstance = {
+        id: b.nextId('not'),
+        refDes: b.nextRef('U'),
+        type: 'gateNot',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: Math.abs(x2 - x1) >= Math.abs(y2 - y1) ? (x2 >= x1 ? 0 : 180) : (y2 >= y1 ? 90 : 270),
+        params: { family: '74HC', tpd: 10e-9 }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, 1, { x: x2, y: y2 });
+      rec = { compId: comp.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case '183':
+    case 'InvertingSchmitt': {
+      const comp: ComponentInstance = {
+        id: b.nextId('sch'),
+        refDes: b.nextRef('U'),
+        type: 'schmittInv',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: 0,
+        params: { family: '74HC', vtPlus: getNum('ut', 0, 2.9), vtMinus: getNum('lt', 1, 1.9) }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, { x: x1, y: y1 });
+      bridgePinToCoord(b, comp, 1, { x: x2, y: y2 });
+      rec = { compId: comp.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case '150': case 'And':
+    case '151': case 'Nand':
+    case '152': case 'Or':
+    case '153': case 'Nor':
+    case '154': case 'Xor':
+    case '431': case 'Xnor': {
+      const gMap: Record<string, ComponentInstance['type']> = {
+        '150': 'gateAnd', And: 'gateAnd',
+        '151': 'gateNand', Nand: 'gateNand',
+        '152': 'gateOr', Or: 'gateOr',
+        '153': 'gateNor', Nor: 'gateNor',
+        '154': 'gateXor', Xor: 'gateXor',
+        '431': 'gateXnor', Xnor: 'gateXnor'
+      };
+      const comp: ComponentInstance = {
+        id: b.nextId('g'),
+        refDes: b.nextRef('U'),
+        type: gMap[code],
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: 0,
+        params: { family: '74HC', tpd: 10e-9 }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 2, { x: x2, y: y2 });
+      rec = { compId: comp.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case '211':
+    case 'aout': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('spk'), refDes: b.nextRef('LS'), type: 'speaker', x: 0, y: 0, rotation: 0, params: { impedance: 8 } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '401':
+    case 'Comparator': {
+      const opH = (flags & 2) ? 8 : 16;
+      const geom = addThreePinBasis(b, x1, y1, x2, y2, opH, (flags & 1) !== 0);
+      const comp: ComponentInstance = {
+        id: b.nextId('cmp'),
+        refDes: b.nextRef('U'),
+        type: 'comparator',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: geom.rot,
+        mirrorY: geom.mirrorY,
+        params: { vHigh: 5, vLow: 0, gain: 2e5, openCollector: 1 }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, geom.pPlus);
+      bridgePinToCoord(b, comp, 1, geom.pMinus);
+      bridgePinToCoord(b, comp, 2, geom.pOut);
+      rec = { compId: comp.id, pos: geom.pOut };
+      break;
+    }
+
+    case '165':
+    case 'Timer': {
+      const comp: ComponentInstance = {
+        id: b.nextId('u555'),
+        refDes: b.nextRef('U'),
+        type: 'ne555',
+        x: snap16((x1 + x2) * 0.5),
+        y: snap16((y1 + y2) * 0.5),
+        rotation: 0,
+        params: { rOut: 25 }
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    default:
+      rec = { pos: { x: x1, y: y1 } };
+      break;
+  }
+
+  b.elmRecords.push(rec);
+}
+
+function addScopeFromIndex(b: ImportBuilder, elmIdx: number, isCurrent: boolean, customLabel?: string): void {
+  if (b.probes.length >= 4) return;
+  const rec = b.elmRecords[elmIdx];
+  if (!rec) return;
+  const ch = (b.probes.length + 1) as 1 | 2 | 3 | 4;
+
+  if (isCurrent && rec.compId) {
+    if (b.probes.some((p) => p.kind === 'current' && p.targetA === rec.compId)) return;
+    b.probes.push({
+      id: b.nextId('pr'),
+      channel: ch,
+      kind: 'current',
+      targetA: rec.compId,
+      label: customLabel || `I(${rec.compId})`
+    });
+    return;
+  }
+
+  if (rec.netName) {
+    if (b.probes.some((p) => p.kind === 'voltage' && p.targetA === rec.netName)) return;
+    b.probes.push({
+      id: b.nextId('pr'),
+      channel: ch,
+      kind: 'voltage',
+      targetA: rec.netName,
+      label: customLabel || `V(${rec.netName})`
+    });
+    return;
+  }
+
+  if (rec.pos) {
+    const netName = `SCOPE${ch}`;
+    b.netLabels.push({ id: b.nextId('nl'), name: netName, x: rec.pos.x, y: rec.pos.y });
+    rec.netName = netName;
+    b.probes.push({
+      id: b.nextId('pr'),
+      channel: ch,
+      kind: 'voltage',
+      targetA: netName,
+      label: customLabel || `V(${netName})`
+    });
   }
 }
 
-/**
- * Imports Falstad Circuit Simulator (`falstad.com/circuit/`) text dumps (`$ 1 ...`).
- */
-export function importFalstadText(text: string): CircuitDocument {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const comps: ComponentInstance[] = [];
-  const wires: WireSegment[] = [];
-  const probes: CircuitDocument['probes'] = [];
+const SKIP_XML_TAGS = new Set(['dm', 'tm', 'mm', 'rlm', 'clm', 'plm', 'ccm', 'o', 'adj', 'h']);
 
-  let refCounts = new Map<string, number>();
-  const nextRef = (prefix: string) => {
-    const c = (refCounts.get(prefix) ?? 0) + 1;
-    refCounts.set(prefix, c);
-    return `${prefix}${c}`;
-  };
+function importFalstadXml(xmlText: string): CircuitDocument {
+  const root = parseSimpleXml(xmlText);
+  if (!root || root.tag !== 'cir') {
+    throw new Error('Invalid Falstad XML: missing <cir> root element.');
+  }
 
-  let idIdx = 1;
-  const nextId = (p: string) => `${p}_${idIdx++}`;
+  const b = createImportBuilder();
+  const ts = Number(root.attrs.ts);
+  const metaScopes: ParsedXmlNode[] = [];
+  const metaAdjs: ParsedXmlNode[] = [];
 
-  for (const line of lines) {
-    if (line.startsWith('$')) continue;
-    const tok = line.split(/\s+/);
-    const code = tok[0];
-    if (tok.length < 5) continue;
+  for (const child of root.children) {
+    if (child.tag === 'o') {
+      metaScopes.push(child);
+      continue;
+    }
+    if (child.tag === 'adj') {
+      metaAdjs.push(child);
+      continue;
+    }
+    if (SKIP_XML_TAGS.has(child.tag)) continue;
 
-    const x1 = snap16(Number(tok[1]) || 0);
-    const y1 = snap16(Number(tok[2]) || 0);
-    const x2 = snap16(Number(tok[3]) || 0);
-    const y2 = snap16(Number(tok[4]) || 0);
+    const coords = (child.attrs.x ?? '0 0 0 0').trim().split(/\s+/).map((v) => snap16(Number(v) || 0));
+    const [x1 = 0, y1 = 0, x2 = x1, y2 = y1] = coords;
+    const flags = Number(child.attrs.f ?? 0) || 0;
+    ingestElement(b, {
+      code: child.tag,
+      x1,
+      y1,
+      x2,
+      y2,
+      flags,
+      attrs: child.attrs,
+      tokens: []
+    });
+  }
 
-    if (code === 'w') {
-      const p1: Point = { x: x1, y: y1 };
-      const p2: Point = { x: x2, y: y2 };
-      wires.push({ id: nextId('w'), points: [p1, p2] });
-    } else if (code === 'g') {
-      // Falstad ground has pin at (x1, y1). Our ground pin is at (cx, cy - 16), so cy = y1 + 16
-      comps.push({ id: nextId('gnd'), refDes: nextRef('GND'), type: 'ground', x: x1, y: y1 + 16, rotation: 0, params: {} });
-    } else if (code === 'r') {
-      const rVal = Number(tok[6]) || 1000;
-      addBridgedComponent(comps, wires, {
-        id: nextId('r'), refDes: nextRef('R'), type: 'resistor', x: 0, y: 0, rotation: 0, params: { resistance: rVal }
-      }, x1, y1, x2, y2);
-    } else if (code === 'c') {
-      const cVal = Number(tok[6]) || 1e-6;
-      addBridgedComponent(comps, wires, {
-        id: nextId('c'), refDes: nextRef('C'), type: 'capacitor', x: 0, y: 0, rotation: 0, params: { capacitance: cVal }
-      }, x1, y1, x2, y2);
-    } else if (code === 'l') {
-      const lVal = Number(tok[6]) || 1e-3;
-      addBridgedComponent(comps, wires, {
-        id: nextId('l'), refDes: nextRef('L'), type: 'inductor', x: 0, y: 0, rotation: 0, params: { inductance: lVal }
-      }, x1, y1, x2, y2);
-    } else if (code === 'd') {
-      addBridgedComponent(comps, wires, {
-        id: nextId('d'), refDes: nextRef('D'), type: 'diode', x: 0, y: 0, rotation: 0, params: { is: 2.52e-9, n: 1.752, rs: 0.568 }
-      }, x1, y1, x2, y2);
-    } else if (code === '162') {
-      addBridgedComponent(comps, wires, {
-        id: nextId('led'), refDes: nextRef('D'), type: 'led', x: 0, y: 0, rotation: 0, params: { color: 'red', maxCurrent: 0.035 }
-      }, x1, y1, x2, y2);
-    } else if (code === 's') {
-      const closed = Number(tok[6]) === 0 ? 1 : 0; // Falstad switch: state 0 is closed
-      addBridgedComponent(comps, wires, {
-        id: nextId('sw'), refDes: nextRef('SW'), type: 'spst', x: 0, y: 0, rotation: 0, params: { closed }
-      }, x1, y1, x2, y2);
-    } else if (code === 'v' || code === 'R') {
-      // Falstad v: tok[6]=waveform (0=DC, 1=AC), tok[7]=freq, tok[8]=maxVoltage, tok[9]=bias
-      const wf = Number(tok[6]) || 0;
-      const freq = Number(tok[7]) || 40;
-      const vMax = Number(tok[8]) || 5;
-      const bias = Number(tok[9]) || 0;
-      // Falstad v puts (-) at (x1,y1) and (+) at (x2,y2)!
-      const isAc = wf !== 0;
-      const comp: ComponentInstance = isAc
-        ? { id: nextId('v'), refDes: nextRef('V'), type: 'acSource', x: 0, y: 0, rotation: 0, params: { amplitude: vMax, freq, dcOffset: bias, acMag: 1, waveform: 'sine' } }
-        : { id: nextId('v'), refDes: nextRef('V'), type: 'dcVoltage', x: 0, y: 0, rotation: 0, params: { voltage: vMax } };
-      // Align '+' (pin 0, dy=-32) with (x2,y2) and '-' (pin 1, dy=+32) with (x1,y1)
-      const cx = snap16((x1 + x2) * 0.5);
-      const cy = snap16((y1 + y2) * 0.5);
-      let rot: 0 | 90 | 180 | 270 = 0;
-      if (Math.abs(y2 - y1) >= Math.abs(x2 - x1)) {
-        rot = y2 < y1 ? 0 : 180; // pin0 dy=-32 points up toward smaller y
-      } else {
-        rot = x2 > x1 ? 90 : 270; // pin0 rotated 90 CW points +x
-      }
-      comp.x = cx;
-      comp.y = cy;
-      comp.rotation = rot;
-      comps.push(comp);
-      const pins = getComponentPins(comp);
-      const pPlus = getPinWorldPos(comp, pins[0]);
-      const pMinus = getPinWorldPos(comp, pins[1]);
-      if (pPlus.x !== x2 || pPlus.y !== y2) wires.push({ id: nextId('w'), points: [{ x: x2, y: y2 }, pPlus] });
-      if (pMinus.x !== x1 || pMinus.y !== y1) wires.push({ id: nextId('w'), points: [{ x: x1, y: y1 }, pMinus] });
+  for (const sc of metaScopes) {
+    const en = Number(sc.attrs.en ?? sc.attrs.e);
+    if (!Number.isFinite(en)) continue;
+    const plotNode = sc.children.find((ch) => ch.tag === 'p');
+    const isCurrent = Number(plotNode?.attrs.v ?? 0) === 3;
+    const overrideElm = plotNode?.attrs.e !== undefined ? Number(plotNode.attrs.e) : en;
+    addScopeFromIndex(b, overrideElm, isCurrent, sc.attrs.lb);
+  }
+
+  for (const adj of metaAdjs) {
+    const elmIdx = Number(adj.attrs.e);
+    const rec = b.elmRecords[elmIdx];
+    const comp = rec?.compId ? b.comps.find((c) => c.id === rec.compId) : undefined;
+    if (!comp) continue;
+    const key =
+      comp.type === 'resistor' ? 'resistance' :
+      comp.type === 'capacitor' || comp.type === 'polCapacitor' ? 'capacitance' :
+      comp.type === 'inductor' ? 'inductance' : null;
+    if (!key) continue;
+    const mn = Number(adj.attrs.mn);
+    const mx = Number(adj.attrs.mx);
+    if (Number.isFinite(mn) && Number.isFinite(mx) && mx > mn) {
+      b.sliders.push({
+        id: b.nextId('sl'),
+        componentId: comp.id,
+        paramKey: key,
+        label: adj.attrs.st || `${comp.refDes}.${key}`,
+        min: mn,
+        max: mx
+      });
     }
   }
 
   return {
     version: 1,
+    title: 'Imported Falstad XML Circuit',
+    components: b.comps,
+    wires: b.wires,
+    netLabels: b.netLabels,
+    probes: b.probes,
+    sliders: b.sliders,
+    params: {},
+    directives: [],
+    subcircuits: [],
+    analysis: Number.isFinite(ts) && ts > 0 ? { tranMaxStep: ts } : undefined
+  };
+}
+
+/**
+ * Unified Falstad importer supporting both modern XML/HTML `<cir>...</cir>` exports
+ * and classic `$ 1 ...` text circuit dumps.
+ */
+export function importFalstad(text: string): CircuitDocument {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('<')) {
+    return importFalstadXml(trimmed);
+  }
+
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const b = createImportBuilder();
+  const pendingScopes: Array<{ elmIdx: number; isCurrent: boolean }> = [];
+
+  for (const line of lines) {
+    if (line.startsWith('$') || line.startsWith('h ') || line.startsWith('34 ') || line.startsWith('32 ')) continue;
+    if (line.startsWith('o ')) {
+      const tok = line.split(/\s+/);
+      const elmIdx = Number(tok[1]);
+      const val = Number(tok[3] ?? 0);
+      if (Number.isFinite(elmIdx)) pendingScopes.push({ elmIdx, isCurrent: val === 3 });
+      continue;
+    }
+
+    const tok = line.split(/\s+/);
+    if (tok.length < 6) continue;
+    const code = tok[0];
+    const x1 = snap16(Number(tok[1]) || 0);
+    const y1 = snap16(Number(tok[2]) || 0);
+    const x2 = snap16(Number(tok[3]) || 0);
+    const y2 = snap16(Number(tok[4]) || 0);
+    const flags = Number(tok[5]) || 0;
+    ingestElement(b, {
+      code,
+      x1,
+      y1,
+      x2,
+      y2,
+      flags,
+      attrs: {},
+      tokens: tok.slice(6)
+    });
+  }
+
+  for (const s of pendingScopes) {
+    addScopeFromIndex(b, s.elmIdx, s.isCurrent);
+  }
+
+  return {
+    version: 1,
     title: 'Imported Falstad Circuit',
-    components: comps,
-    wires,
-    netLabels: [],
-    probes,
-    sliders: [],
+    components: b.comps,
+    wires: b.wires,
+    netLabels: b.netLabels,
+    probes: b.probes,
+    sliders: b.sliders,
     params: {},
     directives: [],
     subcircuits: []
   };
+}
+
+export const importFalstadText = importFalstad;
+
+interface SerializedElm {
+  xml: string;
+  txt: string;
+  compId?: string;
+}
+
+function serializeDocumentElements(doc: CircuitDocument): SerializedElm[] {
+  const out: SerializedElm[] = [];
+
+  for (const w of doc.wires) {
+    for (let i = 0; i + 1 < w.points.length; i++) {
+      const a = w.points[i];
+      const b = w.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
+      out.push({
+        xml: `  <w x="${a.x} ${a.y} ${b.x} ${b.y}" f="0"/>`,
+        txt: `w ${a.x} ${a.y} ${b.x} ${b.y} 0`
+      });
+    }
+  }
+
+  for (const c of doc.components) {
+    const pins = getComponentPins(c, doc);
+    const wp = pins.map((p) => getPinWorldPos(c, p));
+    const p0 = wp[0] ?? { x: c.x, y: c.y };
+    const p1 = wp[1] ?? { x: c.x + 32, y: c.y };
+
+    switch (c.type) {
+      case 'ground':
+        out.push({ xml: `  <g x="${p0.x} ${p0.y} ${p0.x} ${p0.y + 32}" f="0"/>`, txt: `g ${p0.x} ${p0.y} ${p0.x} ${p0.y + 32} 0`, compId: c.id });
+        break;
+      case 'resistor': {
+        const r = Number(c.params.resistance ?? 1000);
+        out.push({ xml: `  <r x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" r="${r}"/>`, txt: `r ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${r}`, compId: c.id });
+        break;
+      }
+      case 'capacitor': {
+        const cap = Number(c.params.capacitance ?? 1e-6);
+        const iv = Number(c.params.initialV ?? 0);
+        out.push({ xml: `  <c x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" c="${cap}" iv="${iv}"/>`, txt: `c ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${cap} ${iv}`, compId: c.id });
+        break;
+      }
+      case 'inductor': {
+        const ind = Number(c.params.inductance ?? 1e-3);
+        out.push({ xml: `  <l x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" l="${ind}" ic="0"/>`, txt: `l ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${ind} 0`, compId: c.id });
+        break;
+      }
+      case 'diode':
+        out.push({ xml: `  <d x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="2" mo="default"/>`, txt: `d ${p0.x} ${p0.y} ${p1.x} ${p1.y} 2 default`, compId: c.id });
+        break;
+      case 'dcVoltage':
+      case 'battery': {
+        const v = Number(c.params.voltage ?? 5);
+        // CircuitJS puts (-) at x1,y1 and (+) at x2,y2!
+        out.push({ xml: `  <v x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" wf="0" maxv="${v}"/>`, txt: `v ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 0 40 ${v} 0 0 0.5`, compId: c.id });
+        break;
+      }
+      case 'acSource': {
+        const amp = Number(c.params.amplitude ?? 5);
+        const fr = Number(c.params.freq ?? 1000);
+        const bias = Number(c.params.dcOffset ?? 0);
+        const wfStr = String(c.params.waveform ?? 'sine');
+        const wf = wfStr === 'square' ? 2 : wfStr === 'triangle' ? 3 : wfStr === 'saw' ? 4 : wfStr === 'pulse' ? 5 : wfStr === 'noise' ? 6 : 1;
+        out.push({
+          xml: `  <v x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" wf="${wf}" fr="${fr}" maxv="${amp}" bias="${bias}"/>`,
+          txt: `v ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${wf} ${fr} ${amp} ${bias} 0 0.5`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'powerRail': {
+        const v = Number(c.params.voltage ?? 5);
+        out.push({ xml: `  <R x="${p0.x} ${p0.y} ${p0.x} ${p0.y - 32}" f="0" wf="0" maxv="${v}"/>`, txt: `R ${p0.x} ${p0.y} ${p0.x} ${p0.y - 32} 0 0 40 ${v} 0 0 0.5`, compId: c.id });
+        break;
+      }
+      case 'spst': {
+        const pos = Number(c.params.closed ?? 1) === 1 ? 0 : 1;
+        out.push({ xml: `  <s x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" p="${pos}"/>`, txt: `s ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${pos} false`, compId: c.id });
+        break;
+      }
+      case 'pushbutton': {
+        const pos = Number(c.params.pressed ?? 0) === 1 ? 0 : 1;
+        out.push({ xml: `  <s x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" p="${pos}" mm="true"/>`, txt: `s ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${pos} true`, compId: c.id });
+        break;
+      }
+      case 'spdt': {
+        const p2 = wp[2] ?? { x: c.x + 32, y: c.y + 16 };
+        const midX = Math.round((p1.x + p2.x) * 0.5);
+        const midY = Math.round((p1.y + p2.y) * 0.5);
+        const pos = Number(c.params.position ?? 0) === 1 ? 1 : 0;
+        out.push({ xml: `  <S x="${p0.x} ${p0.y} ${midX} ${midY}" f="0" p="${pos}"/>`, txt: `S ${p0.x} ${p0.y} ${midX} ${midY} 0 ${pos} false`, compId: c.id });
+        break;
+      }
+      case 'led': {
+        const col = String(c.params.color ?? 'red');
+        const rgb =
+          col === 'green' ? [0, 1, 0] :
+          col === 'blue' ? [0, 0, 1] :
+          col === 'yellow' ? [1, 1, 0] :
+          col === 'white' ? [1, 1, 1] : [1, 0, 0];
+        const mbc = Number(c.params.maxCurrent ?? 0.035);
+        out.push({
+          xml: `  <LED x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" cr="${rgb[0]}" cg="${rgb[1]}" cb="${rgb[2]}" mbc="${mbc}"/>`,
+          txt: `162 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 2 ${rgb[0]} ${rgb[1]} ${rgb[2]} ${mbc}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'zener': {
+        const bv = Number(c.params.bv ?? 5.1);
+        out.push({
+          xml: `  <z x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" zvoltage="${bv}"/>`,
+          txt: `z ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${bv}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'potentiometer': {
+        const ma = Number(c.params.resistance ?? 10000);
+        const po = Number(c.params.position ?? 0.5);
+        out.push({
+          xml: `  <pt x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" ma="${ma}" po="${po}"/>`,
+          txt: `174 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${ma} ${po}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'speaker': {
+        out.push({
+          xml: `  <aout x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0"/>`,
+          txt: `211 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'clock': {
+        const fr = Number(c.params.freq ?? 1000);
+        const vh = Number(c.params.vHigh ?? 5);
+        const vl = Number(c.params.vLow ?? 0);
+        const maxv = (vh - vl) * 0.5;
+        const bias = (vh + vl) * 0.5;
+        out.push({
+          xml: `  <R x="${p0.x} ${p0.y} ${p0.x} ${p0.y - 32}" f="0" wf="2" fr="${fr}" maxv="${maxv}" bias="${bias}"/>`,
+          txt: `R ${p0.x} ${p0.y} ${p0.x} ${p0.y - 32} 0 2 ${fr} ${maxv} ${bias} 0 0.5`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'logicInput': {
+        const st = Number(c.params.state ?? 0) === 1;
+        out.push({
+          xml: `  <L x="${p0.x} ${p0.y} ${p0.x - 32} ${p0.y}" f="0" p="${st ? 'true' : 'false'}"/>`,
+          txt: `L ${p0.x} ${p0.y} ${p0.x - 32} ${p0.y} 0 ${st ? 'true' : 'false'} false 5 0`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'logicOutput': {
+        const th = Number(c.params.vThresh ?? 2.5);
+        out.push({
+          xml: `  <M x="${p0.x} ${p0.y} ${p0.x + 32} ${p0.y}" f="0" th="${th}"/>`,
+          txt: `M ${p0.x} ${p0.y} ${p0.x + 32} ${p0.y} 0 ${th}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'npn':
+      case 'pnp': {
+        const isPnp = c.type === 'pnp';
+        const p2 = wp[2] ?? { x: c.x + 16, y: c.y + 32 };
+        const midX = Math.round((p1.x + p2.x) * 0.5);
+        const midY = Math.round((p1.y + p2.y) * 0.5);
+        const pn = isPnp ? -1 : 1;
+        const be = Number(c.params.bf ?? 100);
+        out.push({
+          xml: `  <t x="${p0.x} ${p0.y} ${midX} ${midY}" f="0" pn="${pn}" be="${be}"/>`,
+          txt: `t ${p0.x} ${p0.y} ${midX} ${midY} 0 ${pn} 0 0 ${be}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'nmos':
+      case 'pmos':
+      case 'njfet': {
+        const p2 = wp[2] ?? { x: c.x + 16, y: c.y + 32 };
+        const midX = Math.round((p1.x + p2.x) * 0.5);
+        const midY = Math.round((p1.y + p2.y) * 0.5);
+        const tag = c.type === 'njfet' ? 'j' : 'f';
+        const fl = c.type === 'pmos' ? 1 : 0;
+        const vt = Number(c.params.vth ?? c.params.vto ?? 2);
+        const be = Number(c.params.kp ?? c.params.beta ?? 0.35);
+        out.push({
+          xml: `  <${tag} x="${p0.x} ${p0.y} ${midX} ${midY}" f="${fl}" vt="${vt}" be="${be}"/>`,
+          txt: `${tag} ${p0.x} ${p0.y} ${midX} ${midY} ${fl} ${vt} ${be}`,
+          compId: c.id
+        });
+        break;
+      }
+      case 'opamp':
+      case 'comparator': {
+        const p2 = wp[2] ?? { x: c.x + 32, y: c.y };
+        const midX = Math.round((p0.x + p1.x) * 0.5);
+        const midY = Math.round((p0.y + p1.y) * 0.5);
+        const ma = Number(c.params.vPlus ?? 15);
+        const mi = Number(c.params.vMinus ?? -15);
+        const ga = Number(c.params.aol ?? c.params.gain ?? 100000);
+        const f = c.mirrorY ? 0 : 1;
+        if (c.type === 'comparator') {
+          out.push({
+            xml: `  <Comparator x="${midX} ${midY} ${p2.x} ${p2.y}" f="${f}"/>`,
+            txt: `401 ${midX} ${midY} ${p2.x} ${p2.y} ${f}`,
+            compId: c.id
+          });
+        } else {
+          out.push({
+            xml: `  <a x="${midX} ${midY} ${p2.x} ${p2.y}" f="${f}" ma="${ma}" mi="${mi}" ga="${ga}"/>`,
+            txt: `a ${midX} ${midY} ${p2.x} ${p2.y} ${f} ${ma} ${mi} ${ga}`,
+            compId: c.id
+          });
+        }
+        break;
+      }
+      case 'gateNot':
+        out.push({ xml: `  <I x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0"/>`, txt: `I ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0`, compId: c.id });
+        break;
+      case 'schmittInv':
+        out.push({ xml: `  <InvertingSchmitt x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0"/>`, txt: `183 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0`, compId: c.id });
+        break;
+      case 'gateAnd':
+      case 'gateNand':
+      case 'gateOr':
+      case 'gateNor':
+      case 'gateXor':
+      case 'gateXnor': {
+        const tagMap: Record<string, [string, string]> = {
+          gateAnd: ['And', '150'],
+          gateNand: ['Nand', '151'],
+          gateOr: ['Or', '152'],
+          gateNor: ['Nor', '153'],
+          gateXor: ['Xor', '154'],
+          gateXnor: ['Xnor', '431']
+        };
+        const p2 = wp[2] ?? { x: c.x + 32, y: c.y };
+        const midX = Math.round((p0.x + p1.x) * 0.5);
+        const midY = Math.round((p0.y + p1.y) * 0.5);
+        const [xTag, tNum] = tagMap[c.type];
+        out.push({ xml: `  <${xTag} x="${midX} ${midY} ${p2.x} ${p2.y}" f="0"/>`, txt: `${tNum} ${midX} ${midY} ${p2.x} ${p2.y} 0`, compId: c.id });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  // Emit labeled nodes
+  const compiled = compileTopology(doc);
+  void compiled;
+  for (const nl of doc.netLabels) {
+    out.push({
+      xml: `  <ln x="${nl.x} ${nl.y} ${nl.x + 16} ${nl.y}" f="0" te="${escapeXml(nl.name)}"/>`,
+      txt: `207 ${nl.x} ${nl.y} ${nl.x + 16} ${nl.y} 0 ${nl.name}`
+    });
+  }
+
+  return out;
+}
+
+export function exportFalstadXml(doc: CircuitDocument): string {
+  const elms = serializeDocumentElements(doc);
+  const lines = [`<cir f="1" ts="0.000005" ic="10" cb="50" pb="50" vr="5" mts="5e-11">`];
+  for (const e of elms) lines.push(e.xml);
+
+  doc.probes.slice(0, 4).forEach((pr, idx) => {
+    const elmIdx = elms.findIndex((e) => e.compId === pr.targetA);
+    if (elmIdx >= 0) {
+      lines.push(`  <o en="${elmIdx}" sp="64" f="x2" p="${idx}">`);
+      lines.push(`    <p v="${pr.kind === 'current' ? 3 : 0}" sc="5"/>`);
+      lines.push(`  </o>`);
+    }
+  });
+
+  for (const sl of doc.sliders) {
+    const elmIdx = elms.findIndex((e) => e.compId === sl.componentId);
+    if (elmIdx >= 0) {
+      lines.push(`  <adj e="${elmIdx}" mn="${sl.min}" mx="${sl.max}" st="${escapeXml(sl.label)}"/>`);
+    }
+  }
+
+  lines.push('</cir>');
+  return lines.join('\n');
+}
+
+export function exportFalstadText(doc: CircuitDocument): string {
+  const elms = serializeDocumentElements(doc);
+  const lines = [`$ 1 0.000005 10.20027730826997 50 5 50 5e-11`];
+  for (const e of elms) lines.push(e.txt);
+  return lines.join('\n');
 }

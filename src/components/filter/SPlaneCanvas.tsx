@@ -135,19 +135,37 @@ export function SPlaneCanvas({
         if (ty > pad && ty < h - pad) ctx.fillText(`${tick > 0 ? '+' : ''}${tick}j`, originX - 16, ty + 3);
       }
 
-      // Interactive jw probe point
+      // Interactive jw probe point + full-width ±jw yellow guide lines (Falstad AFilter style)
       if (probeFreqHz !== null && probeFreqHz > 0) {
         const wNorm = (2 * Math.PI * probeFreqHz) / wc;
         const py = toY(wNorm);
         const pyConj = toY(-wNorm);
         if (py >= 0 && py <= h) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(245, 184, 65, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(pad * 0.5, py);
+          ctx.lineTo(w - pad * 0.5, py);
+          ctx.stroke();
+          ctx.restore();
           ctx.fillStyle = '#f5b841';
           ctx.beginPath();
           ctx.arc(originX, py, 4.5, 0, Math.PI * 2);
           ctx.fill();
         }
         if (pyConj >= 0 && pyConj <= h) {
-          ctx.fillStyle = 'rgba(245, 184, 65, 0.4)';
+          ctx.save();
+          ctx.strokeStyle = 'rgba(245, 184, 65, 0.32)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(pad * 0.5, pyConj);
+          ctx.lineTo(w - pad * 0.5, pyConj);
+          ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = 'rgba(245, 184, 65, 0.45)';
           ctx.beginPath();
           ctx.arc(originX, pyConj, 3.5, 0, Math.PI * 2);
           ctx.fill();

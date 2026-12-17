@@ -9,7 +9,7 @@ import {
   exportWaveformCsv,
   triggerDownload
 } from '../../engine/io/exporters';
-import { importFalstadText } from '../../engine/io/falstadImport';
+import { exportFalstadText, exportFalstadXml, importFalstad } from '../../engine/io/falstadImport';
 import { exportSpiceNetlist, importSpiceNetlist } from '../../engine/io/spiceNetlist';
 
 interface ImportExportDialogProps {
@@ -63,8 +63,8 @@ export function ImportExportDialog({
         const parsed = JSON.parse(txt);
         if (!parsed || !Array.isArray(parsed.components)) throw new Error('Invalid CircLab JSON format.');
         next = parsed;
-      } else if (importKind === 'falstad' || (importKind === 'auto' && /^\$\s+\d/.test(txt))) {
-        next = importFalstadText(txt);
+      } else if (importKind === 'falstad' || (importKind === 'auto' && (/^\$\s+\d/.test(txt) || /^<cir\b/i.test(txt)))) {
+        next = importFalstad(txt);
       } else {
         next = importSpiceNetlist(txt);
       }
@@ -105,16 +105,16 @@ export function ImportExportDialog({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
               <select className="text-input" style={{ flex: 1, minWidth: 190 }} value={importKind} onChange={(e) => setImportKind(e.target.value as typeof importKind)}>
-                <option value="auto">Auto-detect (JSON / SPICE .cir / Falstad)</option>
+                <option value="auto">Auto-detect (JSON / SPICE .cir / Falstad XML or $)</option>
                 <option value="json">CircLab JSON</option>
                 <option value="spice">SPICE Netlist (.cir / .sp)</option>
-                <option value="falstad">Falstad Text Export ($ 1 ...)</option>
+                <option value="falstad">Falstad XML (&lt;cir&gt;) or Text ($ 1 ...)</option>
               </select>
               <label className="btn" style={{ whiteSpace: 'nowrap' }}>
                 Choose File…
                 <input
                   type="file"
-                  accept=".json,.cir,.sp,.spice,.txt"
+                  accept=".json,.cir,.sp,.spice,.txt,.xml,.circuitjs"
                   className="sr-only"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -127,7 +127,7 @@ export function ImportExportDialog({
             <textarea
               className="text-input mono"
               rows={10}
-              placeholder="Paste CircLab JSON, LTspice/SPICE .cir netlist, or Falstad '$ 1 ...' text..."
+              placeholder="Paste CircLab JSON, SPICE .cir netlist, or Falstad <cir> XML / '$ 1 ...' dump..."
               value={rawText}
               onChange={(e) => setRawText(e.target.value)}
               style={{ width: '100%', resize: 'vertical', fontSize: 12 }}
@@ -153,6 +153,20 @@ export function ImportExportDialog({
               onClick={() => triggerDownload(`${slug}.cir`, exportSpiceNetlist(doc))}
             >
               Download SPICE Netlist (.cir)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => triggerDownload(`${slug}.circuitjs.xml`, exportFalstadXml(doc), 'application/xml')}
+            >
+              Download Falstad XML (.xml)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => triggerDownload(`${slug}.falstad.txt`, exportFalstadText(doc))}
+            >
+              Download Falstad Text (.txt)
             </button>
             <button
               type="button"

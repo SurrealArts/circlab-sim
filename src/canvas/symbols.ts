@@ -3,7 +3,7 @@ import { COMPONENT_CATALOG } from '../engine/model/catalog';
 import { getComponentPins } from '../engine/model/subcircuit';
 import type { CircuitDocument, ComponentInstance } from '../engine/model/types';
 import { formatSiValue, parseSiValue } from '../engine/utils/si';
-import type { CanvasTheme } from './colors';
+import { voltageToColor, type CanvasTheme } from './colors';
 
 const SEG_RECTS: Array<[number, number, number, number]> = [
   [-12, -28, 24, 5],  // a
@@ -41,7 +41,10 @@ export function drawComponentSymbol(
   visual: DeviceVisualState | undefined,
   theme: CanvasTheme,
   doc?: CircuitDocument,
-  strokeOverride?: string
+  strokeOverride?: string,
+  pinVoltages?: number[],
+  showVoltages = true,
+  colorblindSafe = false
 ): void {
   const stroke = strokeOverride ?? theme.textPrimary;
   ctx.save();
@@ -57,6 +60,26 @@ export function drawComponentSymbol(
   ctx.lineJoin = 'round';
 
   const pins = getComponentPins(comp, doc);
+
+  const getLeadColor = (pinIdx: number): string => {
+    if (strokeOverride || !showVoltages || !pinVoltages || pinVoltages[pinIdx] === undefined) {
+      return stroke;
+    }
+    return voltageToColor(pinVoltages[pinIdx], 5, theme.isDark, colorblindSafe);
+  };
+
+  const getBodyStroke = (): string | CanvasGradient => {
+    if (strokeOverride || !showVoltages || !pinVoltages || pinVoltages.length < 2) {
+      return stroke;
+    }
+    const c0 = voltageToColor(pinVoltages[0] ?? 0, 5, theme.isDark, colorblindSafe);
+    const c1 = voltageToColor(pinVoltages[1] ?? 0, 5, theme.isDark, colorblindSafe);
+    if (c0 === c1) return c0;
+    const g = ctx.createLinearGradient(-18, 0, 18, 0);
+    g.addColorStop(0, c0);
+    g.addColorStop(1, c1);
+    return g;
+  };
 
   switch (comp.type) {
     case 'ground': {
@@ -101,9 +124,16 @@ export function drawComponentSymbol(
     case 'resistor':
     case 'ldr':
     case 'ntc': {
+      // Lead 1
+      ctx.strokeStyle = getLeadColor(0);
       ctx.beginPath();
       ctx.moveTo(-32, 0);
       ctx.lineTo(-18, 0);
+      ctx.stroke();
+      // Gradient body
+      ctx.strokeStyle = getBodyStroke();
+      ctx.beginPath();
+      ctx.moveTo(-18, 0);
       ctx.lineTo(-15, -6);
       ctx.lineTo(-9, 6);
       ctx.lineTo(-3, -6);
@@ -111,8 +141,14 @@ export function drawComponentSymbol(
       ctx.lineTo(9, -6);
       ctx.lineTo(15, 6);
       ctx.lineTo(18, 0);
+      ctx.stroke();
+      // Lead 2
+      ctx.strokeStyle = getLeadColor(1);
+      ctx.beginPath();
+      ctx.moveTo(18, 0);
       ctx.lineTo(32, 0);
       ctx.stroke();
+      ctx.strokeStyle = stroke;
       if (comp.type === 'ldr') {
         ctx.beginPath();
         ctx.moveTo(-12, -16);
@@ -130,9 +166,14 @@ export function drawComponentSymbol(
     }
 
     case 'potentiometer': {
+      ctx.strokeStyle = getLeadColor(0);
       ctx.beginPath();
       ctx.moveTo(-32, 0);
       ctx.lineTo(-18, 0);
+      ctx.stroke();
+      ctx.strokeStyle = getBodyStroke();
+      ctx.beginPath();
+      ctx.moveTo(-18, 0);
       ctx.lineTo(-15, -6);
       ctx.lineTo(-9, 6);
       ctx.lineTo(-3, -6);
@@ -140,11 +181,15 @@ export function drawComponentSymbol(
       ctx.lineTo(9, -6);
       ctx.lineTo(15, 6);
       ctx.lineTo(18, 0);
+      ctx.stroke();
+      ctx.strokeStyle = getLeadColor(1);
+      ctx.beginPath();
+      ctx.moveTo(18, 0);
       ctx.lineTo(32, 0);
       ctx.stroke();
       const pos = Number(comp.params.position ?? 0.5);
       const wx = -14 + pos * 28;
-      ctx.strokeStyle = theme.accent;
+      ctx.strokeStyle = strokeOverride ? stroke : getLeadColor(2) !== stroke ? getLeadColor(2) : theme.accent;
       ctx.beginPath();
       ctx.moveTo(0, 32);
       ctx.lineTo(0, 14);
@@ -156,6 +201,7 @@ export function drawComponentSymbol(
       ctx.lineTo(wx, 5);
       ctx.lineTo(wx + 4, 10);
       ctx.stroke();
+      ctx.strokeStyle = stroke;
       break;
     }
 
@@ -182,14 +228,23 @@ export function drawComponentSymbol(
     }
 
     case 'inductor': {
+      ctx.strokeStyle = getLeadColor(0);
       ctx.beginPath();
       ctx.moveTo(-32, 0);
       ctx.lineTo(-16, 0);
+      ctx.stroke();
+      ctx.strokeStyle = getBodyStroke();
+      ctx.beginPath();
       for (let i = 0; i < 4; i++) {
         ctx.arc(-12 + i * 8, 0, 4, Math.PI, 0, false);
       }
+      ctx.stroke();
+      ctx.strokeStyle = getLeadColor(1);
+      ctx.beginPath();
+      ctx.moveTo(16, 0);
       ctx.lineTo(32, 0);
       ctx.stroke();
+      ctx.strokeStyle = stroke;
       break;
     }
 
@@ -453,19 +508,44 @@ export function drawComponentSymbol(
       ctx.closePath();
       ctx.fillStyle = theme.surface;
       ctx.fill();
+      ctx.strokeStyle = stroke;
       ctx.stroke();
+
+      ctx.strokeStyle = getLeadColor(0);
       ctx.beginPath();
       ctx.moveTo(-32, -16);
       ctx.lineTo(-22, -16);
+      ctx.stroke();
+
+      ctx.strokeStyle = getLeadColor(1);
+      ctx.beginPath();
       ctx.moveTo(-32, 16);
       ctx.lineTo(-22, 16);
+      ctx.stroke();
+
+      ctx.strokeStyle = getLeadColor(2);
+      ctx.beginPath();
       ctx.moveTo(22, 0);
       ctx.lineTo(32, 0);
       ctx.stroke();
-      ctx.font = '700 11px monospace';
+
+      ctx.fillStyle = stroke;
+      ctx.font = '700 12px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('+', -14, -12);
-      ctx.fillText('−', -14, 20);
+      ctx.textBaseline = 'middle';
+      for (const [sym, py] of [
+        ['+', -16],
+        ['−', 16]
+      ] as const) {
+        ctx.save();
+        ctx.translate(-14, py);
+        if (comp.mirrorX) ctx.scale(-1, 1);
+        if (comp.mirrorY) ctx.scale(1, -1);
+        ctx.fillText(sym, 0, 0);
+        ctx.restore();
+      }
+      ctx.textBaseline = 'alphabetic';
+      ctx.strokeStyle = stroke;
       break;
     }
 

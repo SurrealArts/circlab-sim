@@ -72,8 +72,19 @@ export function SchematicCanvas({
   const [colorblindSafe, setColorblindSafe] = useState(false);
   const [detachMoveMode, setDetachMoveMode] = useState(false);
   const [hoverText, setHoverText] = useState('Hover any node or part');
+  const [simTimeText, setSimTimeText] = useState('t=0 s · Δt=20 µs');
+  const [contextMenu, setContextMenu] = useState<{
+    sx: number;
+    sy: number;
+    world: Point;
+    compId?: string;
+    wireId?: string;
+    segIdx?: number;
+    nodeId?: number;
+  } | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const placeGhostRotRef = useRef<0 | 90 | 180 | 270>(0);
 
   const activePointersRef = useRef<Map<number, Point>>(new Map());
   const pinchZoomRef = useRef<{ dist: number; mid: Point } | null>(null);
@@ -102,6 +113,8 @@ export function SchematicCanvas({
     dragState: DragState | null;
     panning: boolean;
     panStart: Point;
+    panTotalDist: number;
+    cursorWorld: Point | null;
     marqueeStart: Point | null;
     marqueeRect: { x: number; y: number; w: number; h: number } | null;
     probeDragStartNode: string | null;
@@ -117,6 +130,8 @@ export function SchematicCanvas({
     dragState: null,
     panning: false,
     panStart: { x: 0, y: 0 },
+    panTotalDist: 0,
+    cursorWorld: null,
     marqueeStart: null,
     marqueeRect: null,
     probeDragStartNode: null,
@@ -198,6 +213,11 @@ export function SchematicCanvas({
         interactionRef.current.gridDirty = false;
       }
       if (activeC) {
+        const isPlacementOrWire =
+          tool === 'wire' ||
+          tool === 'probe' ||
+          tool === 'netLabel' ||
+          (typeof tool === 'object' && 'place' in tool);
         renderActiveLayer(activeC, doc, compiled, engine.store, vpRef.current, theme, {
           selectedIds,
           hoveredCompId: interactionRef.current.hoveredCompId,
@@ -209,13 +229,20 @@ export function SchematicCanvas({
           colorblindSafe,
           wirePreview: interactionRef.current.wirePreview,
           marqueeRect: interactionRef.current.marqueeRect,
-          pulsePin: interactionRef.current.pulsePin
+          pulsePin: interactionRef.current.pulsePin,
+          cursorWorld: interactionRef.current.cursorWorld,
+          showCrosshair: isPlacementOrWire,
+          placeGhostType: typeof tool === 'object' && 'place' in tool ? tool.place : null,
+          placeGhostRotation: placeGhostRotRef.current
         });
       }
 
-      // Throttled 12Hz hover readout refresh
+      // Throttled 12Hz hover & live t / Δt telemetry refresh
       if (now - lastReadoutMs > 85) {
         lastReadoutMs = now;
+        setSimTimeText(
+          `t=${formatSiValue(engine.store.simTime, 's', 3)} · Δt=${formatSiValue(engine.store.currentDt, 's', 2)}`
+        );
         const hNode = interactionRef.current.hoveredNodeId;
         const hComp = interactionRef.current.hoveredCompId;
         if (hNode !== null && compiled) {
@@ -236,7 +263,7 @@ export function SchematicCanvas({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [doc, compiled, engine, selectedIds, showVoltages, showCurrentDots, showPowerHeatmap, showOpOverlays, colorblindSafe]);
+  }, [doc, compiled, engine, selectedIds, tool, showVoltages, showCurrentDots, showPowerHeatmap, showOpOverlays, colorblindSafe]);
 
   // ResizeObserver for crisp HiDPI grid redraw
   useEffect(() => {
@@ -283,6 +310,7 @@ export function SchematicCanvas({
         interactionRef.current.wireStart = null;
         interactionRef.current.wirePreview = undefined;
         setCmdOpen(false);
+        setContextMenu(null);
         onToolChange('select');
         onSelectIds(new Set());
         return;
@@ -296,7 +324,9 @@ export function SchematicCanvas({
       else if (k === 'm') setDetachMoveMode((d) => !d);
       else if (k === 'f') fitView();
       else if (k === 'r' && !e.ctrlKey && !e.metaKey) {
-        if (selectedIds.size === 1) {
+        if (typeof tool === 'object' && 'place' in tool) {
+          placeGhostRotRef.current = ((placeGhostRotRef.current + 90) % 360) as 0 | 90 | 180 | 270;
+        } else if (selectedIds.size === 1) {
           const id = Array.from(selectedIds)[0];
           const next = {
             ...doc,
@@ -356,26 +386,6 @@ export function SchematicCanvas({
     };
   }, [doc, selectedIds, onToolChange, onSelectIds, onChangeDoc, fitView, onSetLiveParam]);
 
-  const placeComponentAt = (type: keyof typeof COMPONENT_CATALOG, wx: number, wy: number) => {
-    const cat = COMPONENT_CATALOG[type];
-    const snapped = snapPoint({ x: wx, y: wy });
-    const count = doc.components.filter((c) => c.refDes.startsWith(cat.refPrefix)).length + 1;
-    const newComp: ComponentInstance = {
-      id: `${type}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-      refDes: `${cat.refPrefix}${count}`,
-      type,
-      x: snapped.x,
-      y: snapped.y,
-      rotation: 0,
-      params: { ...cat.defaultParams },
-      modelPreset: cat.defaultPreset,
-      tolerance: 0.05,
-      ratings: cat.defaultRatings ? { ...cat.defaultRatings } : undefined
-    };
-    onChangeDoc({ ...doc, components: [...doc.components, newComp] }, true);
-    onSelectIds(new Set([newComp.id]));
-  };
-
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current;
     if (!canvas) return;
@@ -400,15 +410,35 @@ export function SchematicCanvas({
     const world = screenToWorld(sx, sy, vpRef.current);
     const snapped = snapPoint(world);
 
+    setContextMenu(null);
+
     // Middle-mouse / Right-drag / Space / Pan tool
     if (e.button === 1 || e.button === 2 || tool === 'pan' || interactionRef.current.spaceHeld) {
       interactionRef.current.panning = true;
       interactionRef.current.panStart = { x: e.clientX, y: e.clientY };
+      interactionRef.current.panTotalDist = 0;
       return;
     }
 
     if (typeof tool === 'object' && 'place' in tool) {
-      placeComponentAt(tool.place, world.x, world.y);
+      const cat = COMPONENT_CATALOG[tool.place];
+      const existing = doc.components.filter((c) => c.type === tool.place).length + 1;
+      const newComp: ComponentInstance = {
+        id: `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        type: tool.place,
+        refDes: `${cat.refPrefix}${existing}`,
+        x: snapped.x,
+        y: snapped.y,
+        rotation: placeGhostRotRef.current,
+        mirrorX: false,
+        mirrorY: false,
+        params: { ...cat.defaultParams },
+        modelPreset: cat.defaultPreset,
+        tolerance: 0.05,
+        ratings: cat.defaultRatings ? { ...cat.defaultRatings } : undefined
+      };
+      onChangeDoc({ ...doc, components: [...doc.components, newComp] }, true);
+      onSelectIds(new Set([newComp.id]));
       return;
     }
 
@@ -575,10 +605,14 @@ export function SchematicCanvas({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const world = screenToWorld(sx, sy, vpRef.current);
+    interactionRef.current.cursorWorld = snapPoint(world);
 
     if (interactionRef.current.panning) {
-      vpRef.current.panX += e.clientX - interactionRef.current.panStart.x;
-      vpRef.current.panY += e.clientY - interactionRef.current.panStart.y;
+      const dx = e.clientX - interactionRef.current.panStart.x;
+      const dy = e.clientY - interactionRef.current.panStart.y;
+      interactionRef.current.panTotalDist += Math.hypot(dx, dy);
+      vpRef.current.panX += dx;
+      vpRef.current.panY += dy;
       interactionRef.current.panStart = { x: e.clientX, y: e.clientY };
       interactionRef.current.gridDirty = true;
       return;
@@ -771,9 +805,32 @@ export function SchematicCanvas({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          interactionRef.current.cursorWorld = null;
+        }}
         onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
-        onContextMenu={(e) => e.preventDefault()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (interactionRef.current.panTotalDist >= 6) return;
+          const canvas = activeCanvasRef.current;
+          if (!canvas) return;
+          const rect = canvas.getBoundingClientRect();
+          const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
+          const hit = hitTestSchematic(world.x, world.y, doc, compiled);
+          if (hit?.kind === 'component') {
+            onSelectIds(new Set([hit.id]));
+            setContextMenu({ sx: e.clientX, sy: e.clientY, world, compId: hit.id });
+          } else if (hit?.kind === 'wire') {
+            onSelectIds(new Set([hit.id]));
+            setContextMenu({ sx: e.clientX, sy: e.clientY, world, wireId: hit.id, segIdx: hit.segIdx, nodeId: hit.nodeId });
+          } else if (hit?.kind === 'wireVertex') {
+            onSelectIds(new Set([hit.wireId]));
+            setContextMenu({ sx: e.clientX, sy: e.clientY, world, wireId: hit.wireId, segIdx: Math.max(0, hit.vertexIdx - 1) });
+          } else {
+            setContextMenu({ sx: e.clientX, sy: e.clientY, world });
+          }
+        }}
       />
 
       {/* Top HUD */}
@@ -801,7 +858,7 @@ export function SchematicCanvas({
 
         <div className="canvas-hud-banner">
           <span className="canvas-hover-readout">{hoverText}</span>
-          <span className="badge badge-accent mono">{formatSiValue(engine.store.simTime, 's', 3)}</span>
+          <span className="badge badge-accent mono" title="Elapsed simulation time and current solver step size">{simTimeText}</span>
         </div>
       </div>
 
@@ -924,6 +981,213 @@ export function SchematicCanvas({
           <button type="button" className="btn" onClick={fitView}>Fit</button>
         </div>
       </div>
+
+      {/* Right-Click Context Menu (Falstad / KiCad style) */}
+      {contextMenu && (
+        <div
+          className="cmd-palette"
+          role="menu"
+          style={{
+            position: 'fixed',
+            left: Math.min(contextMenu.sx, window.innerWidth - 220),
+            top: Math.min(contextMenu.sy, window.innerHeight - 250),
+            width: 210,
+            zIndex: 45,
+            padding: 6,
+            boxShadow: 'var(--shadow-float)'
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {contextMenu.compId && (
+            <>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onChangeDoc({
+                    ...doc,
+                    components: doc.components.map((c) =>
+                      c.id === contextMenu.compId
+                        ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) }
+                        : c
+                    )
+                  }, true);
+                  setContextMenu(null);
+                }}
+              >
+                <span>Rotate 90° CW</span><span className="rail-hotkey">R</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onChangeDoc({
+                    ...doc,
+                    components: doc.components.map((c) =>
+                      c.id === contextMenu.compId ? { ...c, mirrorY: !c.mirrorY } : c
+                    )
+                  }, true);
+                  setContextMenu(null);
+                }}
+              >
+                <span>Flip Vertical</span><span className="rail-hotkey">↕</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onChangeDoc({
+                    ...doc,
+                    components: doc.components.map((c) =>
+                      c.id === contextMenu.compId ? { ...c, mirrorX: !c.mirrorX } : c
+                    )
+                  }, true);
+                  setContextMenu(null);
+                }}
+              >
+                <span>Flip Horizontal</span><span className="rail-hotkey">↔</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onAddProbe('current', contextMenu.compId!);
+                  setContextMenu(null);
+                }}
+              >
+                <span>View Current in Scope</span><span className="rail-hotkey">I</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  const src = doc.components.find((c) => c.id === contextMenu.compId);
+                  if (src) {
+                    const cat = COMPONENT_CATALOG[src.type];
+                    const n = doc.components.filter((c) => c.type === src.type).length + 1;
+                    const copy: ComponentInstance = {
+                      ...structuredClone(src),
+                      id: `c_${Date.now().toString(36)}`,
+                      refDes: `${cat.refPrefix}${n}`,
+                      x: src.x + 32,
+                      y: src.y + 32
+                    };
+                    onChangeDoc({ ...doc, components: [...doc.components, copy] }, true);
+                    onSelectIds(new Set([copy.id]));
+                  }
+                  setContextMenu(null);
+                }}
+              >
+                <span>Duplicate</span><span className="rail-hotkey">Ctrl+D</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                style={{ color: 'var(--color-danger)' }}
+                onClick={() => {
+                  onChangeDoc({
+                    ...doc,
+                    components: doc.components.filter((c) => c.id !== contextMenu.compId)
+                  }, true);
+                  onSelectIds(new Set());
+                  setContextMenu(null);
+                }}
+              >
+                <span>Delete Component</span><span className="rail-hotkey">Del</span>
+              </button>
+            </>
+          )}
+
+          {contextMenu.wireId && (
+            <>
+              {contextMenu.nodeId !== undefined && compiled && (
+                <button
+                  type="button"
+                  className="cmd-palette-item"
+                  onClick={() => {
+                    onAddProbe('voltage', compiled.nodeNames[contextMenu.nodeId!] ?? 'GND');
+                    setContextMenu(null);
+                  }}
+                >
+                  <span>Probe Node Voltage</span><span className="rail-hotkey">P</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  const { doc: next } = pinchWireAtPoint(doc, contextMenu.wireId!, contextMenu.segIdx ?? 0, contextMenu.world);
+                  onChangeDoc(next, true);
+                  setContextMenu(null);
+                }}
+              >
+                <span>Pinch / Insert Bend</span><span className="rail-hotkey">2×Click</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                style={{ color: 'var(--color-danger)' }}
+                onClick={() => {
+                  onChangeDoc({
+                    ...doc,
+                    wires: doc.wires.filter((w) => w.id !== contextMenu.wireId)
+                  }, true);
+                  onSelectIds(new Set());
+                  setContextMenu(null);
+                }}
+              >
+                <span>Delete Wire</span><span className="rail-hotkey">Del</span>
+              </button>
+            </>
+          )}
+
+          {!contextMenu.compId && !contextMenu.wireId && (
+            <>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onToolChange('wire');
+                  setContextMenu(null);
+                }}
+              >
+                <span>Draw Wire</span><span className="rail-hotkey">W</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  onToolChange('netLabel');
+                  setContextMenu(null);
+                }}
+              >
+                <span>Add Net Label</span><span className="rail-hotkey">N</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  setCmdOpen(true);
+                  setCmdQuery('');
+                  setContextMenu(null);
+                }}
+              >
+                <span>Add Component...</span><span className="rail-hotkey">/</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  fitView();
+                  setContextMenu(null);
+                }}
+              >
+                <span>Fit Schematic</span><span className="rail-hotkey">F</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Fuzzy Command Palette (/) */}
       {cmdOpen && (

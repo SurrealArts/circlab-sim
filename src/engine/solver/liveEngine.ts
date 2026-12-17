@@ -76,6 +76,7 @@ export class LiveSimEngine {
   setTimeStep(dt: number): void {
     this.baseDt = Math.max(1e-9, Math.min(1e-2, dt));
     this.curDt = this.baseDt;
+    this.store.currentDt = this.curDt;
     for (const rt of this.runtimes) rt.linearFactored = false;
   }
 
@@ -183,6 +184,7 @@ export class LiveSimEngine {
   }
 
   private stepOne(dt: number): void {
+    this.store.currentDt = dt;
     const method: IntegrationMethod = this.beDamperSteps > 0 ? 'be' : 'trap';
     const nextTime = this.store.simTime + dt;
     const params = this.doc.params ?? {};

@@ -1,6 +1,7 @@
 import { CompiledCircuit } from '../engine/compiler/topology';
+import { COMPONENT_CATALOG } from '../engine/model/catalog';
 import { getComponentPins, getPinWorldPos } from '../engine/model/subcircuit';
-import type { CircuitDocument, Point } from '../engine/model/types';
+import type { CircuitDocument, ComponentInstance, ComponentType, Point } from '../engine/model/types';
 import { formatSiValue } from '../engine/utils/si';
 import type { SimStore } from '../store/simStore';
 import { powerToColor, voltageToColor, type CanvasTheme } from './colors';
@@ -25,6 +26,10 @@ export interface RenderOptions {
   wirePreview?: Point[];
   marqueeRect?: { x: number; y: number; w: number; h: number } | null;
   pulsePin?: { x: number; y: number; untilMs: number } | null;
+  cursorWorld?: Point | null;
+  showCrosshair?: boolean;
+  placeGhostType?: ComponentType | null;
+  placeGhostRotation?: 0 | 90 | 180 | 270;
 }
 
 export function screenToWorld(sx: number, sy: number, vp: Viewport): Point {
@@ -196,7 +201,26 @@ export function renderActiveLayer(
       if (pw > 1e-4) strokeOverride = powerToColor(pw, comp.ratings?.maxPowerW ?? 0.25, theme.isDark);
     }
 
-    drawComponentSymbol(ctx, comp, vis, theme, doc, strokeOverride);
+    let pinVoltages: number[] | undefined;
+    if (opts.showVoltages && compiled) {
+      const pins = getComponentPins(comp, doc);
+      pinVoltages = pins.map((p) => {
+        const nid = compiled.pinNodeMap.get(`${comp.id}:${p.id}`) ?? 0;
+        return store.nodeVoltages[nid] ?? 0;
+      });
+    }
+
+    drawComponentSymbol(
+      ctx,
+      comp,
+      vis,
+      theme,
+      doc,
+      strokeOverride,
+      pinVoltages,
+      opts.showVoltages,
+      opts.colorblindSafe
+    );
 
     if (isSel) {
       const b = getComponentBounds(comp, doc);
@@ -301,7 +325,45 @@ export function renderActiveLayer(
     ctx.strokeRect(opts.marqueeRect.x, opts.marqueeRect.y, opts.marqueeRect.w, opts.marqueeRect.h);
   }
 
+  // 9. Ghost component preview during Place tool
+  if (opts.placeGhostType && opts.cursorWorld) {
+    const def = COMPONENT_CATALOG[opts.placeGhostType];
+    if (def) {
+      const ghost: ComponentInstance = {
+        id: '__ghost__',
+        type: opts.placeGhostType,
+        refDes: def.refPrefix,
+        x: opts.cursorWorld.x,
+        y: opts.cursorWorld.y,
+        rotation: opts.placeGhostRotation ?? 0,
+        mirrorX: false,
+        mirrorY: false,
+        params: { ...def.defaultParams }
+      };
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      drawComponentSymbol(ctx, ghost, undefined, theme, doc, theme.accent, undefined, false);
+      ctx.restore();
+    }
+  }
+
   ctx.restore();
+
+  // 10. Fullscreen snapped hairline crosshair guides (screen space, exact 1px)
+  if (opts.showCrosshair && opts.cursorWorld) {
+    const sx = Math.round(opts.cursorWorld.x * vp.zoom + vp.panX) + 0.5;
+    const sy = Math.round(opts.cursorWorld.y * vp.zoom + vp.panY) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = theme.isDark ? 'rgba(203, 213, 225, 0.28)' : 'rgba(51, 65, 85, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(sx, 0);
+    ctx.lineTo(sx, h);
+    ctx.moveTo(0, sy);
+    ctx.lineTo(w, sy);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function drawDotsAlongSegment(

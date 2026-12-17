@@ -62,6 +62,7 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
   const [auditionPlaying, setAuditionPlaying] = useState(false);
   const [auditionSource, setAuditionSource] = useState<AuditionSourceKind>('saw');
   const [auditionFreq, setAuditionFreq] = useState(220);
+  const [syncPitch, setSyncPitch] = useState(true);
 
   useEffect(() => {
     const ab = new AudioBridge();
@@ -119,9 +120,13 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
 
   useEffect(() => {
     if (auditionPlaying && audioRef.current) {
-      audioRef.current.updateAuditionSource(auditionSource, auditionFreq, 0.24);
+      const targetFreq =
+        syncPitch && probeFreqHz !== null && probeFreqHz > 0
+          ? Math.max(20, Math.min(18000, probeFreqHz))
+          : auditionFreq;
+      audioRef.current.updateAuditionSource(auditionSource, targetFreq, 0.24);
     }
-  }, [auditionSource, auditionFreq, auditionPlaying]);
+  }, [auditionSource, auditionFreq, probeFreqHz, syncPitch, auditionPlaying]);
 
   // Verify synthesized MNA circuit via Worker (or synchronous fallback in headless tests)
   useEffect(() => {
@@ -393,6 +398,10 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
               title="Generator frequency (Hz)"
             />
           </div>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-secondary)' }}>
+            <input type="checkbox" checked={syncPitch} onChange={(e) => setSyncPitch(e.target.checked)} />
+            <span>Sync Pitch to Plot/S-Plane Cursor</span>
+          </label>
           {auditionSource === 'file' && (
             <label className="btn" style={{ fontSize: 11, width: 'fit-content' }}>
               Choose Audio File…

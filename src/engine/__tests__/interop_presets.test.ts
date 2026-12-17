@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { PRESET_LIBRARY } from '../../data/presets';
 import { compileTopology } from '../compiler/topology';
 import { exportBomCsv } from '../io/exporters';
-import { importFalstadText } from '../io/falstadImport';
+import { exportFalstadXml, importFalstad, importFalstadText } from '../io/falstadImport';
 import { exportSpiceNetlist, importSpiceNetlist } from '../io/spiceNetlist';
 import { LiveSimEngine } from '../solver/liveEngine';
 import { runOpAnalysis } from '../solver/opSolver';
@@ -79,5 +79,83 @@ describe('SPICE/Falstad Interop, Exporters & 10 Curated Presets', () => {
     const csv = exportBomCsv(bcd.doc);
     expect(csv).toContain('Count,Type,Value,RefDes');
     expect(csv).toContain('7,resistor');
+  });
+
+  it('imports user Falstad <cir> op-amp voltage follower XML, creates probes, has 0 ERC errors, and tracks 5V 40Hz sine within 0.05V', () => {
+    const xml = `<cir f="1" ts="0.000005" ic="10.20027730826997" cb="57" pb="50" vr="5" mts="5e-11">
+  <v x="96 224 96 80" f="0" wf="1" fr="40" maxv="5"/>
+  <g x="96 224 96 272" f="0"/>
+  <w x="192 176 192 224" f="0"/>
+  <a x="192 160 320 160" f="1" ma="15" mi="-15" ga="100000" vd="0.000014791923540036223"/>
+  <w x="320 160 320 224" f="0"/>
+  <w x="96 80 192 80" f="0"/>
+  <w x="192 80 192 144" f="0"/>
+  <w x="192 224 320 224" f="0"/>
+  <O x="384 160 432 160" f="0" sc="0"/>
+  <w x="320 160 384 160" f="0"/>
+  <r x="384 160 384 224" f="0" r="1000"/>
+  <g x="384 224 384 272" f="0"/>
+  <o en="0" sp="64" f="x2" p="0">
+    <p v="0" sc="5"/>
+    <p v="3" sc="0.00009765625"/>
+  </o>
+  <o en="8" sp="64" f="x2" p="1">
+    <p v="0" sc="5"/>
+  </o>
+</cir>`;
+
+    const doc = importFalstad(xml);
+    expect(doc.components.length).toBeGreaterThanOrEqual(5);
+    expect(doc.probes.length).toBeGreaterThanOrEqual(2);
+    const opamp = doc.components.find((c) => c.type === 'opamp')!;
+    expect(opamp).toBeDefined();
+    expect(Boolean(opamp.mirrorY)).toBe(false);
+
+    const compiled = compileTopology(doc);
+    const errors = compiled.ercDiagnostics.filter((d) => d.severity === 'error');
+    expect(errors, `ERC errors: ${JSON.stringify(errors)}`).toHaveLength(0);
+
+    const op = runOpAnalysis(compiled, doc);
+    expect(op.converged).toBe(true);
+
+    const engine = new LiveSimEngine();
+    engine.loadCircuit(doc, true);
+    engine.advanceToTime(0.00625, 2e-5); // Quarter cycle of 40Hz -> +5.0V peak
+    const src = doc.components.find((c) => c.type === 'acSource')!;
+    const vIn = engine.store.nodeVoltages[compiled.pinNodeMap.get(`${src.id}:+`) ?? 0] ?? 0;
+    const vOut = engine.store.nodeVoltages[compiled.pinNodeMap.get(`${opamp.id}:out`) ?? 0] ?? 0;
+    expect(Math.abs(vIn - 5)).toBeLessThan(0.15);
+    expect(Math.abs(vOut - vIn)).toBeLessThan(0.05);
+  });
+
+  it('supports f="0" mirrorY op-amp, 1-post <R> rail, <adj> slider, and XML round-trip .op accuracy', () => {
+    const xml = `<cir ts="0.000005">
+  <R x="96 80 96 48" f="0" wf="0" maxv="9"/>
+  <r x="96 80 96 144" f="0" r="1000"/>
+  <r x="96 144 96 208" f="0" r="2000"/>
+  <g x="96 208 96 240" f="0"/>
+  <a x="160 144 256 144" f="0" ma="15" mi="-15" ga="100000"/>
+  <adj e="1" mn="1" mx="10000" st="Sweep R1"/>
+</cir>`;
+    const doc = importFalstad(xml);
+    const opamp = doc.components.find((c) => c.type === 'opamp')!;
+    expect(opamp.mirrorY).toBe(true);
+    expect(doc.components.some((c) => c.type === 'powerRail')).toBe(true);
+    expect(doc.sliders.length).toBeGreaterThanOrEqual(1);
+
+    // Export XML -> re-import -> compare divider voltages
+    const divPreset = PRESET_LIBRARY.find((p) => p.id === 'basic-divider-led') ?? PRESET_LIBRARY[0];
+    const reimported = importFalstad(exportFalstadXml(divPreset.doc));
+    const origOp = runOpAnalysis(compileTopology(divPreset.doc), divPreset.doc);
+    const impOp = runOpAnalysis(compileTopology(reimported), reimported);
+    expect(origOp.converged).toBe(true);
+    expect(impOp.converged).toBe(true);
+    for (const v of origOp.nodeVoltages) {
+      if (Math.abs(v) < 1e-3) continue;
+      const closest = Array.from(impOp.nodeVoltages).reduce((best, x) =>
+        Math.abs(x - v) < Math.abs(best - v) ? x : best
+      );
+      expect(Math.abs(closest - v)).toBeLessThan(1e-4);
+    }
   });
 });

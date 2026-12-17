@@ -20,6 +20,7 @@ export class SimStore {
   pinCurrents: Map<string, number> = new Map();
   visualStates: Map<string, DeviceVisualState> = new Map();
   simTime = 0;
+  currentDt = 2e-5;
   running = true;
   converged = true;
   stepCount = 0;
