@@ -1,8 +1,21 @@
-import { Download, Image as ImageIcon, Pause, Play, Settings, Crosshair, X } from 'lucide-react';
+import { Crosshair, Download, Image as ImageIcon, Pause, Play } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { readCanvasTheme } from '../../canvas/colors';
 import { exportWaveformCsv, triggerDownload } from '../../engine/io/exporters';
 import type { ProbeDef } from '../../engine/model/types';
+import {
+  computeAutoScale,
+  extractChronological,
+  findStabilizedTrigger,
+  measurePhaseDeg,
+  measureWaveform,
+  niceVPerDiv,
+  resampleWindow,
+  type CouplingMode,
+  type DsoChannelStats,
+  type TriggerEdge,
+  type TriggerSweepMode
+} from '../../engine/solver/dsoTrigger';
 import { computeFft } from '../../engine/solver/fftMath';
 import { formatSiValue } from '../../engine/utils/si';
 import type { SimStore } from '../../store/simStore';
@@ -15,206 +28,58 @@ export interface ScopeCanvasProps {
   onRemoveProbe?: (channel: number) => void;
 }
 
-type ViewMode = 'strips' | 'stacked' | 'overlay' | 'xy' | 'fft';
-type MathMode = 'off' | 'diff' | 'add' | 'mul';
-type CouplingMode = 'DC' | 'AC' | 'GND';
-type AcqState = 'run' | 'hold' | 'single';
+type DsoViewMode = 'main' | 'splitFft' | 'lanes' | 'xy';
+type DsoMathMode = 'off' | 'diff' | 'add' | 'mul' | 'ddt';
+type BenchSubTab = 'trig' | 'ch' | 'horiz';
 
-interface ChannelConfig {
-  visible: boolean;
+interface DsoChannelConfig {
+  enabled: boolean;
   autoScale: boolean;
   vPerDiv: number;
   offsetDiv: number;
   coupling: CouplingMode;
   invert: boolean;
-  showMax: boolean;
-  showMin: boolean;
-  showRms: boolean;
-  showFreq: boolean;
-  showDuty: boolean;
 }
 
-interface StripGearAnchor {
-  ch: number;
-  left: number;
-  top: number;
-  label: string;
-}
-
-interface SnapshotData {
-  channels: Float64Array[];
+interface CapturedFrame {
+  samples: Float64Array[];
   active: boolean[];
   labels: string[];
-  writePtr: number;
   dt: number;
+  trigStatus: "TRIG'D" | 'AUTO' | 'WAIT' | 'STOP';
+  trigRange: [number, number];
 }
 
-interface ChannelStats {
-  min: number;
-  max: number;
-  avg: number;
-  rms: number;
-  vpp: number;
-  freqHz: number;
-  dutyPct: number;
-}
-
-const VDIV_STEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 const MIN_LOG_V = Math.log10(0.01);
 const MAX_LOG_V = Math.log10(20000);
 
-function defaultChannelConfig(): ChannelConfig {
+function defaultDsoChannel(): DsoChannelConfig {
   return {
-    visible: true,
+    enabled: true,
     autoScale: true,
     vPerDiv: 2,
     offsetDiv: 0,
     coupling: 'DC',
-    invert: false,
-    showMax: true,
-    showMin: false,
-    showRms: true,
-    showFreq: true,
-    showDuty: false
+    invert: false
   };
 }
 
-function niceVPerDiv(peakSpan: number): number {
-  const target = Math.max(0.01, peakSpan / 3.2);
-  for (const s of VDIV_STEPS) {
-    if (s >= target * 0.92) return s;
-  }
-  return 20000;
-}
-
-function sampleRing(buf: Float64Array, size: number, writePtr: number, ageBack: number): number {
-  const idx = ((writePtr - 1 - ageBack) % size + size) % size;
-  return buf[idx] ?? 0;
-}
-
-function analyzeSignalWindow(
-  buf: Float64Array,
-  size: number,
-  writePtr: number,
-  n: number,
-  startBack: number,
-  dt: number,
-  cfg: ChannelConfig
-): { samples: Float64Array; stats: ChannelStats } {
-  const out = new Float64Array(n);
-  if (cfg.coupling === 'GND') {
-    return {
-      samples: out,
-      stats: { min: 0, max: 0, avg: 0, rms: 0, vpp: 0, freqHz: 0, dutyPct: 0 }
-    };
-  }
-
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
-    const back = startBack + (n - 1 - i);
-    const v = sampleRing(buf, size, writePtr, back);
-    out[i] = v;
-    sum += v;
-  }
-  const rawMean = n > 0 ? sum / n : 0;
-  const dcOffset = cfg.coupling === 'AC' ? rawMean : 0;
-  const sign = cfg.invert ? -1 : 1;
-
-  let min = Infinity;
-  let max = -Infinity;
-  let sum2 = 0;
-  let postSum = 0;
-  for (let i = 0; i < n; i++) {
-    const v = (out[i] - dcOffset) * sign;
-    out[i] = v;
-    if (v < min) min = v;
-    if (v > max) max = v;
-    postSum += v;
-    sum2 += v * v;
-  }
-  if (!Number.isFinite(min)) {
-    min = 0;
-    max = 0;
-  }
-  const avg = n > 0 ? postSum / n : 0;
-  const rms = n > 0 ? Math.sqrt(sum2 / n) : 0;
-  const vpp = Math.max(0, max - min);
-
-  // Midpoint crossing detection for Frequency & Duty Cycle
-  let freqHz = 0;
-  let dutyPct = 0;
-  if (vpp > 1e-4 && n >= 8 && dt > 0) {
-    const mid = (max + min) * 0.5;
-    const hyst = vpp * 0.08;
-    const risingEdges: number[] = [];
-    const fallingEdges: number[] = [];
-    let above = out[0] >= mid;
-
-    for (let i = 1; i < n; i++) {
-      const prev = out[i - 1];
-      const cur = out[i];
-      if (!above && cur >= mid + hyst) {
-        const frac = cur !== prev ? (mid - prev) / (cur - prev) : 0;
-        risingEdges.push(i - 1 + Math.max(0, Math.min(1, frac)));
-        above = true;
-      } else if (above && cur <= mid - hyst) {
-        const frac = cur !== prev ? (mid - prev) / (cur - prev) : 0;
-        fallingEdges.push(i - 1 + Math.max(0, Math.min(1, frac)));
-        above = false;
-      }
-    }
-
-    if (risingEdges.length >= 2) {
-      const totalSpan = risingEdges[risingEdges.length - 1] - risingEdges[0];
-      const periodSamples = totalSpan / (risingEdges.length - 1);
-      if (periodSamples > 1) {
-        freqHz = 1 / (periodSamples * dt);
-        // Duty cycle: average high time between rising and subsequent falling edge
-        let highSum = 0;
-        let highCnt = 0;
-        for (const rIdx of risingEdges) {
-          const nextFall = fallingEdges.find((f) => f > rIdx);
-          if (nextFall !== undefined) {
-            highSum += nextFall - rIdx;
-            highCnt++;
-          }
-        }
-        if (highCnt > 0) {
-          dutyPct = Math.max(0, Math.min(100, ((highSum / highCnt) / periodSamples) * 100));
-        }
-      }
-    }
-  }
-
+function emptyStats(): DsoChannelStats {
   return {
-    samples: out,
-    stats: { min, max, avg, rms, vpp, freqHz, dutyPct }
+    min: 0, max: 0, avg: 0, rms: 0, vpp: 0,
+    freqHz: 0, periodS: 0, dutyPct: 0, posWidthS: 0, riseTimeS: 0, fallTimeS: 0
   };
 }
 
-function findTriggerDelay(
-  buf: Float64Array,
-  size: number,
-  writePtr: number,
-  n: number,
-  baseBack: number,
-  trigMode: 'free' | 'rising' | 'falling',
-  level: number
-): { back: number; triggered: boolean } {
-  if (trigMode === 'free') return { back: baseBack, triggered: false };
-  const searchLen = Math.min(size - n - 4, Math.max(64, n));
-  // Anchor trigger at ~20% from left edge -> need (0.8 * n) samples newer than trigger point
-  const postSamples = Math.floor(n * 0.8);
-  for (let b = baseBack; b < baseBack + searchLen; b++) {
-    const vCur = sampleRing(buf, size, writePtr, b + postSamples);
-    const vPrev = sampleRing(buf, size, writePtr, b + postSamples + 1);
-    const hit = trigMode === 'rising' ? vPrev < level && vCur >= level : vPrev > level && vCur <= level;
-    if (hit) return { back: b, triggered: true };
-  }
-  return { back: baseBack, triggered: false };
-}
-
-function drawGraticule(ctx: CanvasRenderingContext2D, x0: number, y0: number, w: number, h: number, gridCol: string, borderCol: string) {
+function drawKeysightGraticule(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+  gridCol: string,
+  borderCol: string
+) {
   ctx.strokeStyle = gridCol;
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -223,149 +88,168 @@ function drawGraticule(ctx: CanvasRenderingContext2D, x0: number, y0: number, w:
     ctx.moveTo(gx, y0);
     ctx.lineTo(gx, y0 + h);
   }
-  for (let j = 1; j < 4; j++) {
-    const gy = y0 + (h * j) / 4;
+  for (let j = 1; j < 8; j++) {
+    const gy = y0 + (h * j) / 8;
     ctx.moveTo(x0, gy);
     ctx.lineTo(x0 + w, gy);
   }
   ctx.stroke();
+
+  // Center-axis minor ticks (Keysight 5 subdivisions per division)
+  const cx = x0 + w * 0.5;
+  const cy = y0 + h * 0.5;
   ctx.strokeStyle = borderCol;
+  ctx.beginPath();
+  for (let s = 1; s < 50; s++) {
+    if (s % 5 === 0) continue;
+    const tx = x0 + (w * s) / 50;
+    ctx.moveTo(tx, cy - 2.5);
+    ctx.lineTo(tx, cy + 2.5);
+  }
+  for (let s = 1; s < 40; s++) {
+    if (s % 5 === 0) continue;
+    const ty = y0 + (h * s) / 40;
+    ctx.moveTo(cx - 2.5, ty);
+    ctx.lineTo(cx + 2.5, ty);
+  }
+  ctx.stroke();
+
   ctx.strokeRect(x0, y0, w, h);
+}
+
+function drawGroundMarker(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  chNum: number,
+  color: string
+) {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 5);
+  ctx.lineTo(x + 11, y - 5);
+  ctx.lineTo(x + 16, y);
+  ctx.lineTo(x + 11, y + 5);
+  ctx.lineTo(x, y + 5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#04131e';
+  ctx.font = '800 8.5px var(--font-mono), monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(String(chNum), x + 6, y + 3);
+  ctx.restore();
 }
 
 export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: ScopeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const persistCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [viewMode, setViewMode] = useState<ViewMode>('strips');
-  const [mathMode, setMathMode] = useState<MathMode>('off');
-  const [acqState, setAcqState] = useState<AcqState>('run');
+  const [subTab, setSubTab] = useState<BenchSubTab>('trig');
+  const [running, setRunning] = useState(true);
+  const [sweepMode, setSweepMode] = useState<TriggerSweepMode>('auto');
+  const [trigEdge, setTrigEdge] = useState<TriggerEdge>('rising');
+  const [trigSrc, setTrigSrc] = useState<number>(0);
+  const [trigLevelV, setTrigLevelV] = useState<number>(0);
+  const [holdoffPct, setHoldoffPct] = useState<number>(15);
+  const [hfReject, setHfReject] = useState<boolean>(false);
+
   const [selectedCh, setSelectedCh] = useState<number>(0);
-  const [openGearCh, setOpenGearCh] = useState<number | null>(null);
-  const [chConfigs, setChConfigs] = useState<ChannelConfig[]>(() => [
-    defaultChannelConfig(),
-    defaultChannelConfig(),
-    defaultChannelConfig(),
-    defaultChannelConfig()
+  const [chConfigs, setChConfigs] = useState<DsoChannelConfig[]>(() => [
+    defaultDsoChannel(),
+    defaultDsoChannel(),
+    defaultDsoChannel(),
+    defaultDsoChannel()
   ]);
 
-  const [horizSamples, setHorizSamples] = useState(512);
-  const [hPosPct, setHPosPct] = useState(0); // -80..0
-  const [trigMode, setTrigMode] = useState<'free' | 'rising' | 'falling'>('free');
-  const [trigSrc, setTrigSrc] = useState(0);
-  const [trigPct, setTrigPct] = useState(0); // -100..+100 (% of trigger range)
+  const [windowSamples, setWindowSamples] = useState<number>(512);
+  const [delayDiv, setDelayDiv] = useState<number>(0); // -3..+3 divisions from center (0 => T at 20% or center)
+  const [viewMode, setViewMode] = useState<DsoViewMode>('main');
+  const [mathMode, setMathMode] = useState<DsoMathMode>('off');
+  const [persist, setPersist] = useState<boolean>(false);
 
   const [cursor1, setCursor1] = useState(0.25);
   const [cursor2, setCursor2] = useState(0.75);
   const dragCursorRef = useRef<1 | 2 | null>(null);
 
-  const [stripGears, setStripGears] = useState<StripGearAnchor[]>([]);
-  const gearKeyRef = useRef('');
+  const lastValidFrameRef = useRef<CapturedFrame | null>(null);
+  const lastRenderedFrameRef = useRef<CapturedFrame | null>(null);
   const lastSummaryAtRef = useRef(0);
-  const frozenRef = useRef<SnapshotData | null>(null);
-  const lastWindowRef = useRef<{ dt: number; times: Float64Array; series: Array<{ label: string; values: Float64Array }> } | null>(null);
+  const lastExportRef = useRef<{ times: Float64Array; series: Array<{ label: string; values: Float64Array }> } | null>(null);
+  const trigStatsRangeRef = useRef<[number, number]>([-5, 5]);
+  const persistSigRef = useRef('');
 
   const [summary, setSummary] = useState({
-    dt: 0,
-    dtCursors: 0,
-    dvCursors: 0,
-    trigVolts: 0,
+    dt: store.scopeSampleDt,
+    trigStatus: 'AUTO' as CapturedFrame['trigStatus'],
     activeFlags: [false, false, false, false],
     labels: ['CH1', 'CH2', 'CH3', 'CH4'],
-    chStats: [
-      { vpp: 0, rms: 0, freqHz: 0, dutyPct: 0, vPerDiv: 2 },
-      { vpp: 0, rms: 0, freqHz: 0, dutyPct: 0, vPerDiv: 2 },
-      { vpp: 0, rms: 0, freqHz: 0, dutyPct: 0, vPerDiv: 2 },
-      { vpp: 0, rms: 0, freqHz: 0, dutyPct: 0, vPerDiv: 2 }
-    ],
-    fftPeakHz: 0,
-    fftThd: 0
+    vDivs: [2, 2, 2, 2],
+    trigMinV: -5,
+    trigMaxV: 5,
+    selStats: emptyStats(),
+    phaseDeg: null as number | null,
+    dtCursors: 0,
+    dvCursors: 0
   });
 
-  const snapshotStore = useCallback((): SnapshotData => ({
-    channels: store.scopeChannels.map((buf) => new Float64Array(buf)),
-    active: [...store.scopeChannelActive],
-    labels: [...store.scopeChannelLabels],
-    writePtr: store.scopeWritePtr,
-    dt: store.scopeSampleDt
-  }), [store]);
-
-  const updateChannel = useCallback((idx: number, patch: Partial<ChannelConfig>) => {
+  const updateChannel = useCallback((idx: number, patch: Partial<DsoChannelConfig>) => {
     setChConfigs((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
   }, []);
 
-  const toggleAcqHold = useCallback(() => {
-    setAcqState((prev) => {
-      if (prev === 'run') {
-        frozenRef.current = snapshotStore();
-        return 'hold';
-      }
-      frozenRef.current = null;
-      return 'run';
-    });
-  }, [snapshotStore]);
+  const handleSingleShot = useCallback(() => {
+    setSweepMode('single');
+    setRunning(true);
+  }, []);
 
-  const triggerSingleShot = useCallback(() => {
-    frozenRef.current = null;
-    if (trigMode === 'free') setTrigMode('rising');
-    setAcqState('single');
-  }, [trigMode]);
+  const handleSet50Pct = useCallback(() => {
+    const [vMin, vMax] = trigStatsRangeRef.current;
+    setTrigLevelV(Number(((vMin + vMax) * 0.5).toPrecision(3)));
+  }, []);
 
-  const handleAutoSet = useCallback(() => {
-    const src = acqState === 'hold' && frozenRef.current ? frozenRef.current : {
-      channels: store.scopeChannels,
-      active: store.scopeChannelActive,
-      labels: store.scopeChannelLabels,
-      writePtr: store.scopeWritePtr,
-      dt: store.scopeSampleDt
-    };
-    const probeSpan = Math.min(2048, store.scopeSize - 16);
-    let primaryFreq = 0;
-
-    setChConfigs((prev) => prev.map((cfg, ch) => {
-      if (!src.active[ch]) return cfg;
-      const { stats } = analyzeSignalWindow(src.channels[ch], store.scopeSize, src.writePtr, probeSpan, 0, src.dt, {
-        ...cfg,
-        coupling: 'DC',
-        invert: false
-      });
-      if (primaryFreq === 0 && stats.freqHz > 0) primaryFreq = stats.freqHz;
-      const peak = Math.max(Math.abs(stats.max), Math.abs(stats.min), stats.vpp * 0.5, 0.02);
-      return {
-        ...cfg,
-        visible: true,
-        autoScale: false,
-        vPerDiv: niceVPerDiv(peak * 2.1),
-        offsetDiv: 0
-      };
-    }));
-
-    setHPosPct(0);
-    setTrigPct(0);
-    if (primaryFreq > 0 && src.dt > 0) {
-      const targetSamples = Math.round((3.5 / primaryFreq) / src.dt);
-      setHorizSamples(Math.max(120, Math.min(4096, targetSamples)));
-    } else {
-      setHorizSamples(512);
-    }
-  }, [acqState, store]);
+  const handleAutoScale = useCallback(() => {
+    const n = Math.min(2048, store.scopeSize - 8);
+    const arrays = [0, 1, 2, 3].map((ch) =>
+      store.scopeChannelActive[ch]
+        ? extractChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, n, chConfigs[ch].coupling, chConfigs[ch].invert)
+        : null
+    );
+    const res = computeAutoScale(arrays, Math.max(1e-12, store.scopeSampleDt));
+    setTrigSrc(res.trigSrc);
+    setTrigLevelV(Number(res.trigLevelV.toPrecision(3)));
+    setWindowSamples(res.windowSamples);
+    setDelayDiv(0);
+    setChConfigs((prev) =>
+      prev.map((cfg, ch) =>
+        store.scopeChannelActive[ch]
+          ? { ...cfg, enabled: true, autoScale: false, vPerDiv: res.vPerDivs[ch], offsetDiv: 0 }
+          : cfg
+      )
+    );
+  }, [chConfigs, store]);
 
   const handleExportCsv = useCallback(() => {
-    const snap = lastWindowRef.current;
+    const snap = lastExportRef.current;
     if (!snap || snap.series.length === 0) return;
     const csv = exportWaveformCsv(snap.times, 'time_s', snap.series);
-    triggerDownload(`circlab-scope-${Date.now()}.csv`, csv, 'text/csv;charset=utf-8');
+    triggerDownload(`circlab-dso-${Date.now()}.csv`, csv, 'text/csv;charset=utf-8');
   }, []);
 
   const handleExportPng = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const url = canvas.toDataURL('image/png');
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `circlab-scope-${Date.now()}.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.download = `circlab-dso-${Date.now()}.png`;
     a.click();
   }, []);
+
+  useEffect(() => {
+    if (!persist) {
+      persistCanvasRef.current = null;
+      persistSigRef.current = '';
+    }
+  }, [persist]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -390,23 +274,28 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
       ctx.fillStyle = theme.bgCanvas;
       ctx.fillRect(0, 0, W, H);
 
-      // External SPICE transient mode
-      if (externalTran && externalTran.series.length > 0 && viewMode !== 'fft') {
-        const len = externalTran.times.length;
-        const padL = 8;
-        const padR = 8;
-        const padT = 8;
-        const padB = 18;
-        const plotW = Math.max(20, W - padL - padR);
-        const plotH = Math.max(20, H - padT - padB);
-        drawGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
+      const padL = 22;
+      const padR = 16;
+      const padT = 22;
+      const padB = 34;
+      const plotW = Math.max(40, W - padL - padR);
+      const plotH = Math.max(40, H - padT - padB);
 
+      // External SPICE transient analysis mode
+      if (externalTran && externalTran.series.length > 0 && viewMode === 'main') {
+        const len = externalTran.times.length;
+        drawKeysightGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL + 1, padT + 1, plotW - 2, plotH - 2);
+        ctx.clip();
         externalTran.series.slice(0, 4).forEach((s, si) => {
-          const cfg = chConfigs[si] ?? defaultChannelConfig();
-          if (!cfg.visible) return;
-          const vDiv = cfg.autoScale ? niceVPerDiv(s.values.reduce((m, v) => Math.max(m, Math.abs(v)), 0.05) * 2) : cfg.vPerDiv;
-          const midY = padT + plotH * 0.5 - (cfg.offsetDiv * plotH) / 4;
-          const pxPerV = plotH / (vDiv * 4);
+          const cfg = chConfigs[si] ?? defaultDsoChannel();
+          if (!cfg.enabled) return;
+          const peak = s.values.reduce((m, v) => Math.max(m, Math.abs(v)), 0.05);
+          const vDiv = cfg.autoScale ? niceVPerDiv(peak * 2.1) : cfg.vPerDiv;
+          const midY = padT + plotH * 0.5 - (cfg.offsetDiv * plotH) / 8;
+          const pxPerV = plotH / (vDiv * 8);
           ctx.strokeStyle = theme.chColors[si];
           ctx.lineWidth = 1.6;
           ctx.beginPath();
@@ -419,439 +308,570 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           ctx.stroke();
         });
         ctx.restore();
+        ctx.restore();
         return;
       }
 
-      const src = acqState === 'hold' && frozenRef.current ? frozenRef.current : {
-        channels: store.scopeChannels,
-        active: store.scopeChannelActive,
-        labels: store.scopeChannelLabels,
-        writePtr: store.scopeWritePtr,
-        dt: store.scopeSampleDt
-      };
+      const dt = Math.max(1e-12, store.scopeSampleDt);
+      const n = Math.max(64, Math.min(windowSamples, store.scopeSize - 32));
+      const trigFrac = Math.max(0.1, Math.min(0.9, 0.2 + delayDiv / 10));
+      const preSamples = Math.round(trigFrac * n);
+      const postSamples = Math.max(4, n - preSamples);
+      const extractCount = Math.min(store.scopeSize, Math.max(n + 64, n * 3));
+      const holdoffSamples = Math.round((holdoffPct / 100) * n);
 
-      const activeChs = [0, 1, 2, 3].filter((ch) => src.active[ch] && chConfigs[ch].visible);
-      const dt = Math.max(1e-12, src.dt);
-      const n = Math.max(32, Math.min(horizSamples, store.scopeSize - 32));
-      const baseBack = Math.max(0, Math.round((-hPosPct / 100) * (store.scopeSize - n - 32)));
+      let frame: CapturedFrame;
+      const frozenSource = lastValidFrameRef.current ?? lastRenderedFrameRef.current;
+      if (!running && frozenSource) {
+        frame = { ...frozenSource, trigStatus: 'STOP' };
+      } else {
+        const trigCfg = chConfigs[trigSrc] ?? chConfigs[0];
+        const rawChannels = [0, 1, 2, 3].map((ch) =>
+          store.scopeChannelActive[ch]
+            ? extractChronological(
+                store.scopeChannels[ch],
+                store.scopeSize,
+                store.scopeWritePtr,
+                extractCount,
+                chConfigs[ch].coupling,
+                chConfigs[ch].invert
+              )
+            : new Float64Array(extractCount)
+        );
 
-      // Determine trigger delay using trigger source's effective scale
-      const trigCfg = chConfigs[trigSrc] ?? chConfigs[0];
-      const preStats = analyzeSignalWindow(src.channels[trigSrc], store.scopeSize, src.writePtr, n, baseBack, dt, trigCfg).stats;
-      const trigSpanV = trigCfg.autoScale
-        ? Math.max(0.04, Math.max(Math.abs(preStats.max), Math.abs(preStats.min)) * 1.1)
-        : Math.max(0.04, trigCfg.vPerDiv * 2);
-      const trigVolts = (trigPct / 100) * trigSpanV;
+        const trigRaw = rawChannels[trigSrc];
+        const trigRes = store.scopeChannelActive[trigSrc]
+          ? findStabilizedTrigger(trigRaw, {
+              edge: trigEdge,
+              level: trigLevelV,
+              preSamples,
+              postSamples,
+              holdoffSamples,
+              hfReject
+            })
+          : {
+              triggered: false,
+              exactTrigIdx: extractCount - 1 - postSamples,
+              startExact: Math.max(0, extractCount - n),
+              levelV: trigLevelV,
+              vMin: -5,
+              vMax: 5
+            };
 
-      const trigRes = acqState === 'hold'
-        ? { back: baseBack, triggered: false }
-        : findTriggerDelay(src.channels[trigSrc], store.scopeSize, src.writePtr, n, baseBack, trigMode, trigVolts);
+        trigStatsRangeRef.current = [trigRes.vMin, trigRes.vMax];
 
-      if (acqState === 'single' && trigRes.triggered) {
-        frozenRef.current = snapshotStore();
-        setAcqState('hold');
+        if (trigRes.triggered) {
+          const aligned = [0, 1, 2, 3].map((ch) =>
+            store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], trigRes.startExact, n) : new Float64Array(n)
+          );
+          frame = {
+            samples: aligned,
+            active: [...store.scopeChannelActive],
+            labels: [...store.scopeChannelLabels],
+            dt,
+            trigStatus: "TRIG'D",
+            trigRange: [trigRes.vMin, trigRes.vMax]
+          };
+          lastValidFrameRef.current = frame;
+          if (sweepMode === 'single') {
+            setRunning(false);
+          }
+        } else if ((sweepMode === 'normal' || sweepMode === 'single') && lastValidFrameRef.current) {
+          frame = {
+            ...lastValidFrameRef.current,
+            trigStatus: 'WAIT',
+            trigRange: [trigRes.vMin, trigRes.vMax]
+          };
+        } else {
+          // Auto free-run fallback (or Single waiting before first valid trigger)
+          const fallbackStart = Math.max(0, extractCount - n);
+          const untriggered = [0, 1, 2, 3].map((ch) =>
+            store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], fallbackStart, n) : new Float64Array(n)
+          );
+          frame = {
+            samples: untriggered,
+            active: [...store.scopeChannelActive],
+            labels: [...store.scopeChannelLabels],
+            dt,
+            trigStatus: sweepMode === 'auto' ? (trigCfg.coupling === 'GND' ? 'AUTO' : 'AUTO') : 'WAIT',
+            trigRange: [trigRes.vMin, trigRes.vMax]
+          };
+        }
+        lastRenderedFrameRef.current = frame;
       }
 
-      const analyzed = [0, 1, 2, 3].map((ch) => {
-        if (!src.active[ch]) return null;
-        return analyzeSignalWindow(src.channels[ch], store.scopeSize, src.writePtr, n, trigRes.back, dt, chConfigs[ch]);
-      });
-
+      const activeChs = [0, 1, 2, 3].filter((ch) => frame.active[ch] && chConfigs[ch].enabled);
+      const statsAll = [0, 1, 2, 3].map((ch) =>
+        frame.active[ch] ? measureWaveform(frame.samples[ch], frame.dt) : emptyStats()
+      );
       const effectiveVDiv = [0, 1, 2, 3].map((ch) => {
         const cfg = chConfigs[ch];
-        const st = analyzed[ch]?.stats;
-        if (!cfg.autoScale || !st) return cfg.vPerDiv;
+        if (!cfg.autoScale || !frame.active[ch]) return cfg.vPerDiv;
+        const st = statsAll[ch];
         const absPeak = Math.max(Math.abs(st.max), Math.abs(st.min), st.vpp * 0.5, 0.01);
         return niceVPerDiv(absPeak * 2.1);
       });
 
-      // Math trace series if requested
+      // Math trace
       let mathValues: Float64Array | null = null;
       let mathLabel = '';
-      if (mathMode !== 'off' && analyzed[0] && analyzed[1]) {
+      if (mathMode !== 'off' && frame.active[0] && (mathMode === 'ddt' || frame.active[1])) {
         mathValues = new Float64Array(n);
-        const a = analyzed[0].samples;
-        const b = analyzed[1].samples;
-        mathLabel = mathMode === 'diff' ? 'CH1−CH2' : mathMode === 'add' ? 'CH1+CH2' : 'CH1×CH2';
+        const a = frame.samples[0];
+        const b = frame.samples[1];
+        mathLabel = mathMode === 'diff' ? 'CH1−CH2' : mathMode === 'add' ? 'CH1+CH2' : mathMode === 'mul' ? 'CH1×CH2' : 'd/dt(CH1)';
         for (let i = 0; i < n; i++) {
-          mathValues[i] = mathMode === 'diff' ? a[i] - b[i] : mathMode === 'add' ? a[i] + b[i] : a[i] * b[i];
+          if (mathMode === 'diff') mathValues[i] = a[i] - b[i];
+          else if (mathMode === 'add') mathValues[i] = a[i] + b[i];
+          else if (mathMode === 'mul') mathValues[i] = a[i] * b[i];
+          else mathValues[i] = i === 0 ? 0 : (a[i] - a[i - 1]) * 0.1;
         }
       }
 
-      // Update export cache
+      // Export cache
       const times = new Float64Array(n);
-      for (let i = 0; i < n; i++) times[i] = i * dt;
-      const exportSeries = activeChs.map((ch) => ({
-        label: src.labels[ch] || `CH${ch + 1}`,
-        values: analyzed[ch]!.samples
+      for (let i = 0; i < n; i++) times[i] = (i - preSamples) * frame.dt;
+      const expSeries = activeChs.map((ch) => ({
+        label: frame.labels[ch] || `CH${ch + 1}`,
+        values: frame.samples[ch]
       }));
-      if (mathValues) exportSeries.push({ label: mathLabel, values: mathValues });
-      lastWindowRef.current = { dt, times, series: exportSeries };
+      if (mathValues) expSeries.push({ label: mathLabel, values: mathValues });
+      lastExportRef.current = { times, series: expSeries };
 
-      let fftPeakHz = 0;
-      let fftThd = 0;
-      const newStripGears: StripGearAnchor[] = [];
+      // 1. Keysight Top Bezel Bar
+      ctx.fillStyle = theme.isDark ? '#0f172a' : '#e2e8f0';
+      ctx.fillRect(0, 0, W, padT - 2);
+      let bx = 8;
+      const chipMaxRight = W > 420 ? W * 0.40 : W - 165;
+      for (const ch of [0, 1, 2, 3]) {
+        if (!frame.active[ch]) continue;
+        const cfg = chConfigs[ch];
+        const chipTxt = `${ch + 1}:${formatSiValue(effectiveVDiv[ch], 'V/', 1)}${cfg.enabled ? ` ${cfg.coupling}` : ' OFF'}`;
+        ctx.font = '700 9.5px var(--font-mono), monospace';
+        const cw = ctx.measureText(chipTxt).width + 8;
+        if (bx + cw > chipMaxRight) break;
+        ctx.fillStyle = cfg.enabled ? theme.chColors[ch] : theme.textMuted;
+        ctx.textAlign = 'left';
+        ctx.fillText(chipTxt, bx, 13);
+        bx += cw + 4;
+      }
+
+      const timePerDiv = (n * frame.dt) / 10;
+      const delaySec = -delayDiv * timePerDiv;
+      ctx.fillStyle = theme.textSecondary;
+      ctx.font = '600 9.5px var(--font-mono), monospace';
+      ctx.textAlign = 'center';
+      if (W > 420) {
+        ctx.fillText(`${formatSiValue(timePerDiv, 's/div', 2)} · H:${formatSiValue(delaySec, 's', 1)}`, W * 0.54, 13);
+      }
+
+      const trigCol =
+        frame.trigStatus === "TRIG'D"
+          ? '#22c55e'
+          : frame.trigStatus === 'STOP'
+            ? '#ef4444'
+            : '#eab308';
+      const edgeArrow = trigEdge === 'rising' ? '↑' : trigEdge === 'falling' ? '↓' : '↕';
+      ctx.fillStyle = trigCol;
+      ctx.font = '800 9.5px var(--font-mono), monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${frame.trigStatus} ${edgeArrow} C${trigSrc + 1} ${formatSiValue(trigLevelV, 'V', 2)}`, W - 8, 13);
+
+      // 2. Main Plotting Area
+      let fftSubY = padT;
+      let fftSubH = 0;
+      const mainPlotH = viewMode === 'splitFft' ? Math.floor(plotH * 0.58) : plotH;
+      if (viewMode === 'splitFft') {
+        fftSubY = padT + mainPlotH + 8;
+        fftSubH = Math.max(30, plotH - mainPlotH - 8);
+      }
 
       if (activeChs.length === 0) {
+        drawKeysightGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
         ctx.fillStyle = theme.textMuted;
         ctx.font = '12px var(--font-sans), sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('No active scope probes visible. Click a wire with Probe tool (P) or re-enable a channel.', W / 2, H / 2);
-      } else if (viewMode === 'fft') {
-        const fftCh = src.active[selectedCh] ? selectedCh : activeChs[0];
-        const sig = analyzed[fftCh]!.samples;
-        const fftRes = computeFft(times, sig, 'hann');
-        fftPeakHz = fftRes.fundamentalHz;
-        fftThd = fftRes.thdPercent;
-
-        const padL = 44;
-        const padR = 12;
-        const padT = 18;
-        const padB = 22;
-        const plotW = Math.max(40, W - padL - padR);
-        const plotH = Math.max(30, H - padT - padB);
-        drawGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
-
-        const lenF = fftRes.freqs.length;
-        const maxDb = Math.max(20, Math.ceil(fftRes.magDb.reduce((m, v) => Math.max(m, v), -80) / 20) * 20);
-        const minDb = maxDb - 100;
-        const nyquist = fftRes.freqs[lenF - 1] || 1;
-
-        ctx.strokeStyle = theme.chColors[fftCh];
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        for (let i = 1; i < lenF; i++) {
-          const x = padL + (fftRes.freqs[i] / nyquist) * plotW;
-          const db = Math.max(minDb, Math.min(maxDb, fftRes.magDb[i]));
-          const y = padT + ((maxDb - db) / (maxDb - minDb)) * plotH;
-          if (i === 1) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = '10px var(--font-mono), monospace';
-        ctx.textAlign = 'right';
-        ctx.fillText(`${maxDb} dB`, padL - 4, padT + 9);
-        ctx.fillText(`${minDb} dB`, padL - 4, padT + plotH);
-        ctx.textAlign = 'left';
-        ctx.fillStyle = theme.chColors[fftCh];
-        ctx.fillText(
-          `FFT ${src.labels[fftCh]}  |  f0 = ${fftPeakHz > 0 ? formatSiValue(fftPeakHz, 'Hz', 3) : '—'}  |  THD = ${fftThd.toFixed(1)}%  |  Nyq = ${formatSiValue(nyquist, 'Hz', 2)}`,
-          padL + 6,
-          12
-        );
-        ctx.textAlign = 'right';
-        ctx.fillStyle = theme.textMuted;
-        ctx.fillText(formatSiValue(nyquist, 'Hz', 2), padL + plotW, H - 5);
-        ctx.textAlign = 'left';
-        ctx.fillText('0 Hz', padL, H - 5);
+        ctx.fillText('No enabled oscilloscope channels. Probe a wire or enable C1–C4.', padL + plotW * 0.5, padT + plotH * 0.5);
       } else if (viewMode === 'xy' && activeChs.length >= 2) {
+        drawKeysightGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
         const chA = activeChs[0];
         const chB = activeChs[1];
-        const bufA = analyzed[chA]!.samples;
-        const bufB = analyzed[chB]!.samples;
-        const pxPerVA = Math.min(W, H) / (effectiveVDiv[chA] * 4);
-        const pxPerVB = Math.min(W, H) / (effectiveVDiv[chB] * 4);
-        drawGraticule(ctx, 8, 8, W - 16, H - 16, theme.gridLine, theme.borderStrong);
-
+        const bufA = frame.samples[chA];
+        const bufB = frame.samples[chB];
+        const pxPerVA = Math.min(plotW, plotH) / (effectiveVDiv[chA] * 8);
+        const pxPerVB = Math.min(plotW, plotH) / (effectiveVDiv[chB] * 8);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL + 1, padT + 1, plotW - 2, plotH - 2);
+        ctx.clip();
         ctx.strokeStyle = theme.accent;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         for (let i = 0; i < n; i++) {
-          const x = W * 0.5 + bufA[i] * pxPerVA;
-          const y = H * 0.5 - bufB[i] * pxPerVB;
+          const x = padL + plotW * 0.5 + bufA[i] * pxPerVA;
+          const y = padT + plotH * 0.5 - bufB[i] * pxPerVB;
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.stroke();
-
-        ctx.fillStyle = theme.textSecondary;
-        ctx.font = '10.5px var(--font-mono), monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`X: ${src.labels[chA]} (${formatSiValue(effectiveVDiv[chA], 'V/div', 2)})`, 14, 22);
-        ctx.fillText(`Y: ${src.labels[chB]} (${formatSiValue(effectiveVDiv[chB], 'V/div', 2)})`, 14, 35);
-      } else if (viewMode === 'overlay') {
-        const padL = 8;
-        const padR = 8;
-        const padT = 8;
-        const padB = 18;
-        const plotW = Math.max(20, W - padL - padR);
-        const plotH = Math.max(20, H - padT - padB);
-        drawGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
-
-        for (const ch of activeChs) {
-          const cfg = chConfigs[ch];
-          const vDiv = effectiveVDiv[ch];
-          const buf = analyzed[ch]!.samples;
-          const midY = padT + plotH * 0.5 - (cfg.offsetDiv * plotH) / 4;
-          const pxPerV = plotH / (vDiv * 4);
-          ctx.strokeStyle = theme.chColors[ch];
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          for (let i = 0; i < n; i++) {
-            const x = padL + (i / Math.max(1, n - 1)) * plotW;
-            const y = Math.max(padT, Math.min(padT + plotH, midY - buf[i] * pxPerV));
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        }
-        if (mathValues) {
-          const mDiv = Math.max(effectiveVDiv[0], effectiveVDiv[1]);
-          const pxPerV = plotH / (mDiv * 4);
-          const midY = padT + plotH * 0.5;
-          ctx.strokeStyle = '#e879f9';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          for (let i = 0; i < n; i++) {
-            const x = padL + (i / Math.max(1, n - 1)) * plotW;
-            const y = Math.max(padT, Math.min(padT + plotH, midY - mathValues[i] * pxPerV));
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        }
-      } else {
-        // 'strips' (side-by-side Falstad) or 'stacked' (vertical multi-lane)
-        const hasMathStrip = Boolean(mathValues);
-        const totalSlots = activeChs.length + (hasMathStrip ? 1 : 0);
-        const stacked = viewMode === 'stacked';
-        const gap = 8;
-        const padT = 6;
-        const padB = 18;
-        const slotW = stacked ? Math.max(20, W - 16) : (W - gap * (totalSlots + 1)) / totalSlots;
-        const slotH = stacked ? Math.max(28, (H - padT - padB - gap * (totalSlots - 1)) / totalSlots) : Math.max(28, H - padT - padB);
-
+        ctx.restore();
+      } else if (viewMode === 'lanes') {
+        const laneCount = activeChs.length + (mathValues ? 1 : 0);
+        const gap = 6;
+        const laneH = Math.max(24, (plotH - gap * (laneCount - 1)) / laneCount);
         activeChs.forEach((ch, idx) => {
-          const sx = stacked ? 8 : gap + idx * (slotW + gap);
-          const sy = stacked ? padT + idx * (slotH + gap) : padT;
+          const ly = padT + idx * (laneH + gap);
           const cfg = chConfigs[ch];
-          const an = analyzed[ch]!;
           const vDiv = effectiveVDiv[ch];
-
-          drawGraticule(ctx, sx, sy, slotW, slotH, theme.gridLine, theme.borderStrong);
+          const midY = ly + laneH * 0.5 - (cfg.offsetDiv * laneH) / 6;
+          const pxPerV = laneH / (vDiv * 6);
+          drawKeysightGraticule(ctx, padL, ly, plotW, laneH, theme.gridLine, theme.borderStrong);
+          drawGroundMarker(ctx, 2, Math.max(ly + 6, Math.min(ly + laneH - 6, midY)), ch + 1, theme.chColors[ch]);
 
           ctx.save();
           ctx.beginPath();
-          ctx.rect(sx + 1, sy + 1, Math.max(2, slotW - 2), Math.max(2, slotH - 2));
+          ctx.rect(padL + 1, ly + 1, plotW - 2, laneH - 2);
           ctx.clip();
-
-          // Center / 0V reference line
-          const midY = sy + slotH * 0.5 - (cfg.offsetDiv * slotH) / 4;
-          const pxPerV = slotH / (vDiv * 4);
-          ctx.strokeStyle = 'rgba(148,163,184,0.22)';
-          ctx.beginPath();
-          ctx.moveTo(sx, Math.max(sy, Math.min(sy + slotH, midY)));
-          ctx.lineTo(sx + slotW, Math.max(sy, Math.min(sy + slotH, midY)));
-          ctx.stroke();
-
-          // Trigger level marker on trigger source strip
-          if (trigMode !== 'free' && ch === trigSrc) {
-            const ty = Math.max(sy + 2, Math.min(sy + slotH - 2, midY - trigVolts * pxPerV));
-            ctx.save();
-            ctx.strokeStyle = theme.warn;
-            ctx.setLineDash([3, 3]);
-            ctx.beginPath();
-            ctx.moveTo(sx, ty);
-            ctx.lineTo(sx + slotW, ty);
-            ctx.stroke();
-            ctx.restore();
-          }
-
-          // Waveform trace
           ctx.strokeStyle = theme.chColors[ch];
           ctx.lineWidth = 1.6;
           ctx.beginPath();
           for (let i = 0; i < n; i++) {
-            const x = sx + (i / Math.max(1, n - 1)) * slotW;
-            const y = Math.max(sy, Math.min(sy + slotH, midY - an.samples[i] * pxPerV));
+            const x = padL + (i / Math.max(1, n - 1)) * plotW;
+            const y = Math.max(ly, Math.min(ly + laneH, midY - frame.samples[ch][i] * pxPerV));
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           }
           ctx.stroke();
-
-          // Readout overlay (top-left of strip, clipped cleanly within slot)
-          const st = an.stats;
-          const badgeParts: string[] = [];
-          if (cfg.showMax) badgeParts.push(`Max=${formatSiValue(st.max, 'V', slotW < 210 ? 1 : 2)}`);
-          if (cfg.showMin) badgeParts.push(`Min=${formatSiValue(st.min, 'V', 1)}`);
-          if (cfg.showRms) badgeParts.push(`RMS=${formatSiValue(st.rms, 'V', slotW < 210 ? 1 : 2)}`);
-          if (cfg.showFreq && st.freqHz > 0) badgeParts.push(`${formatSiValue(st.freqHz, 'Hz', 2)}`);
-          if (cfg.showDuty && st.dutyPct > 0) badgeParts.push(`Duty ${st.dutyPct.toFixed(0)}%`);
-
-          const headerTxt = slotW < 215
-            ? `${src.labels[ch]} · ${formatSiValue(vDiv, 'V/div', 1)}`
-            : `${src.labels[ch]} (${cfg.coupling}${cfg.invert ? ' INV' : ''} · ${formatSiValue(vDiv, 'V/div', 2)})`;
-
-          ctx.fillStyle = theme.isDark ? 'rgba(9, 14, 23, 0.72)' : 'rgba(248, 250, 252, 0.76)';
-          ctx.fillRect(sx + 2, sy + 2, Math.max(0, slotW - 4), badgeParts.length > 0 ? 23 : 12);
-
           ctx.fillStyle = theme.chColors[ch];
-          ctx.font = '700 10px var(--font-mono), monospace';
+          ctx.font = '700 9.5px var(--font-mono), monospace';
           ctx.textAlign = 'left';
-          ctx.fillText(headerTxt, sx + 5, sy + 12, Math.max(20, slotW - 10));
-          if (badgeParts.length > 0) {
-            ctx.fillStyle = theme.textPrimary;
-            ctx.font = '600 9.5px var(--font-mono), monospace';
-            ctx.fillText(badgeParts.join(' · '), sx + 5, sy + 23, Math.max(20, slotW - 10));
-          }
-
+          ctx.fillText(`${frame.labels[ch]} · ${formatSiValue(vDiv, 'V/div', 1)}`, padL + 6, ly + 12);
           ctx.restore();
-
-          newStripGears.push({
-            ch,
-            left: Math.round(sx + 5),
-            top: Math.round(sy + slotH - 25),
-            label: src.labels[ch] || `CH${ch + 1}`
-          });
         });
 
         if (mathValues) {
           const idx = activeChs.length;
-          const sx = stacked ? 8 : gap + idx * (slotW + gap);
-          const sy = stacked ? padT + idx * (slotH + gap) : padT;
+          const ly = padT + idx * (laneH + gap);
           let mPeak = 0.02;
           for (let i = 0; i < n; i++) mPeak = Math.max(mPeak, Math.abs(mathValues[i]));
           const mDiv = niceVPerDiv(mPeak * 2.1);
-          const pxPerV = slotH / (mDiv * 4);
-          const midY = sy + slotH * 0.5;
-          drawGraticule(ctx, sx, sy, slotW, slotH, theme.gridLine, theme.borderStrong);
+          const midY = ly + laneH * 0.5;
+          const pxPerV = laneH / (mDiv * 6);
+          drawKeysightGraticule(ctx, padL, ly, plotW, laneH, theme.gridLine, theme.borderStrong);
           ctx.save();
           ctx.beginPath();
-          ctx.rect(sx + 1, sy + 1, Math.max(2, slotW - 2), Math.max(2, slotH - 2));
+          ctx.rect(padL + 1, ly + 1, plotW - 2, laneH - 2);
           ctx.clip();
           ctx.strokeStyle = '#e879f9';
           ctx.lineWidth = 1.6;
           ctx.beginPath();
           for (let i = 0; i < n; i++) {
-            const x = sx + (i / Math.max(1, n - 1)) * slotW;
-            const y = Math.max(sy, Math.min(sy + slotH, midY - mathValues[i] * pxPerV));
+            const x = padL + (i / Math.max(1, n - 1)) * plotW;
+            const y = Math.max(ly, Math.min(ly + laneH, midY - mathValues[i] * pxPerV));
             if (i === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
           }
           ctx.stroke();
           ctx.fillStyle = '#e879f9';
-          ctx.font = '700 10px var(--font-mono), monospace';
+          ctx.font = '700 9.5px var(--font-mono), monospace';
           ctx.textAlign = 'left';
-          ctx.fillText(`MATH ${mathLabel} (${formatSiValue(mDiv, 'V/div', 2)})`, sx + 5, sy + 12, Math.max(20, slotW - 10));
+          ctx.fillText(`MATH ${mathLabel} · ${formatSiValue(mDiv, 'V/div', 1)}`, padL + 6, ly + 12);
+          ctx.restore();
+        }
+
+        // Top amber T▼ trigger time marker shared across all aligned lanes
+        const trigX = padL + trigFrac * plotW;
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.moveTo(trigX - 5, padT);
+        ctx.lineTo(trigX + 5, padT);
+        ctx.lineTo(trigX, padT + 6);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // 'main' or top portion of 'splitFft'
+        drawKeysightGraticule(ctx, padL, padT, plotW, mainPlotH, theme.gridLine, theme.borderStrong);
+
+        // Phosphor persistence management
+        const sigKey = `${Math.round(plotW)}x${Math.round(mainPlotH)}:${viewMode}:${windowSamples}:${effectiveVDiv.join(',')}`;
+        if (persist) {
+          if (!persistCanvasRef.current) persistCanvasRef.current = document.createElement('canvas');
+          const pCan = persistCanvasRef.current;
+          const pw = Math.round(plotW * dpr);
+          const ph = Math.round(mainPlotH * dpr);
+          if (pCan.width !== pw || pCan.height !== ph || persistSigRef.current !== sigKey) {
+            pCan.width = pw;
+            pCan.height = ph;
+            persistSigRef.current = sigKey;
+          }
+          const pCtx = pCan.getContext('2d');
+          if (pCtx) {
+            pCtx.save();
+            pCtx.setTransform(1, 0, 0, 1, 0, 0);
+            pCtx.globalCompositeOperation = 'destination-out';
+            pCtx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+            pCtx.fillRect(0, 0, pw, ph);
+            pCtx.globalCompositeOperation = 'source-over';
+            pCtx.scale(dpr, dpr);
+            for (const ch of activeChs) {
+              const cfg = chConfigs[ch];
+              const midY = mainPlotH * 0.5 - (cfg.offsetDiv * mainPlotH) / 8;
+              const pxPerV = mainPlotH / (effectiveVDiv[ch] * 8);
+              pCtx.strokeStyle = theme.chColors[ch];
+              pCtx.globalAlpha = 0.42;
+              pCtx.lineWidth = 1.4;
+              pCtx.beginPath();
+              for (let i = 0; i < n; i++) {
+                const x = (i / Math.max(1, n - 1)) * plotW;
+                const y = Math.max(0, Math.min(mainPlotH, midY - frame.samples[ch][i] * pxPerV));
+                if (i === 0) pCtx.moveTo(x, y);
+                else pCtx.lineTo(x, y);
+              }
+              pCtx.stroke();
+            }
+            pCtx.restore();
+            ctx.drawImage(pCan, padL, padT, plotW, mainPlotH);
+          }
+        }
+
+        // Ground markers on left bezel
+        for (const ch of activeChs) {
+          const cfg = chConfigs[ch];
+          const midY = padT + mainPlotH * 0.5 - (cfg.offsetDiv * mainPlotH) / 8;
+          drawGroundMarker(ctx, 2, Math.max(padT + 6, Math.min(padT + mainPlotH - 6, midY)), ch + 1, theme.chColors[ch]);
+        }
+
+        // Trigger horizontal marker ◄T & vertical T▼
+        const trigX = padL + trigFrac * plotW;
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.moveTo(trigX - 5, padT);
+        ctx.lineTo(trigX + 5, padT);
+        ctx.lineTo(trigX, padT + 6);
+        ctx.closePath();
+        ctx.fill();
+
+        const tCfg = chConfigs[trigSrc] ?? chConfigs[0];
+        const tMidY = padT + mainPlotH * 0.5 - (tCfg.offsetDiv * mainPlotH) / 8;
+        const tPxPerV = mainPlotH / (effectiveVDiv[trigSrc] * 8);
+        const trigY = Math.max(padT + 2, Math.min(padT + mainPlotH - 2, tMidY - trigLevelV * tPxPerV));
+        ctx.beginPath();
+        ctx.moveTo(padL + plotW + 1, trigY);
+        ctx.lineTo(padL + plotW + 10, trigY - 4);
+        ctx.lineTo(padL + plotW + 10, trigY + 4);
+        ctx.closePath();
+        ctx.fill();
+
+        // Traces clipped inside graticule
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL + 1, padT + 1, plotW - 2, mainPlotH - 2);
+        ctx.clip();
+
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.32)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(padL, trigY);
+        ctx.lineTo(padL + plotW, trigY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (const ch of activeChs) {
+          const cfg = chConfigs[ch];
+          const vDiv = effectiveVDiv[ch];
+          const midY = padT + mainPlotH * 0.5 - (cfg.offsetDiv * mainPlotH) / 8;
+          const pxPerV = mainPlotH / (vDiv * 8);
+          ctx.strokeStyle = theme.chColors[ch];
+          ctx.lineWidth = 1.65;
+          ctx.beginPath();
+          for (let i = 0; i < n; i++) {
+            const x = padL + (i / Math.max(1, n - 1)) * plotW;
+            const y = Math.max(padT, Math.min(padT + mainPlotH, midY - frame.samples[ch][i] * pxPerV));
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+
+        if (mathValues) {
+          let mPeak = 0.02;
+          for (let i = 0; i < n; i++) mPeak = Math.max(mPeak, Math.abs(mathValues[i]));
+          const mDiv = niceVPerDiv(mPeak * 2.1);
+          const pxPerV = mainPlotH / (mDiv * 8);
+          const midY = padT + mainPlotH * 0.5;
+          ctx.strokeStyle = '#e879f9';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          for (let i = 0; i < n; i++) {
+            const x = padL + (i / Math.max(1, n - 1)) * plotW;
+            const y = Math.max(padT, Math.min(padT + mainPlotH, midY - mathValues[i] * pxPerV));
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+
+        ctx.restore();
+
+        // Split FFT bottom panel
+        if (viewMode === 'splitFft' && fftSubH >= 28) {
+          const fftCh = frame.active[selectedCh] ? selectedCh : activeChs[0];
+          const sig = frame.samples[fftCh];
+          const fftTimes = new Float64Array(n);
+          for (let i = 0; i < n; i++) fftTimes[i] = i * frame.dt;
+          const fftRes = computeFft(fftTimes, sig, 'hann');
+
+          drawKeysightGraticule(ctx, padL, fftSubY, plotW, fftSubH, theme.gridLine, theme.borderStrong);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(padL + 1, fftSubY + 1, plotW - 2, fftSubH - 2);
+          ctx.clip();
+
+          const lenF = fftRes.freqs.length;
+          const maxDb = Math.max(20, Math.ceil(fftRes.magDb.reduce((m, v) => Math.max(m, v), -80) / 20) * 20);
+          const minDb = maxDb - 100;
+          const nyq = fftRes.freqs[lenF - 1] || 1;
+          ctx.strokeStyle = theme.chColors[fftCh];
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          for (let i = 1; i < lenF; i++) {
+            const x = padL + (fftRes.freqs[i] / nyq) * plotW;
+            const db = Math.max(minDb, Math.min(maxDb, fftRes.magDb[i]));
+            const y = fftSubY + ((maxDb - db) / (maxDb - minDb)) * fftSubH;
+            if (i === 1) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.fillStyle = theme.chColors[fftCh];
+          ctx.font = '700 9.5px var(--font-mono), monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(
+            `FFT C${fftCh + 1} · f0=${fftRes.fundamentalHz > 0 ? formatSiValue(fftRes.fundamentalHz, 'Hz', 2) : '—'} · THD=${fftRes.thdPercent.toFixed(1)}% · Span ${formatSiValue(nyq, 'Hz', 2)}`,
+            padL + 6,
+            fftSubY + 11,
+            plotW - 12
+          );
           ctx.restore();
         }
       }
 
-      // Vertical cursors C1 & C2 (for time/voltage domain views)
+      // 3. Cursors X1 / X2 (in time-domain views)
       let dvCursors = 0;
-      if (viewMode !== 'xy' && viewMode !== 'fft' && activeChs.length > 0) {
-        const c1x = 8 + cursor1 * (W - 16);
-        const c2x = 8 + cursor2 * (W - 16);
+      const cursorH = viewMode === 'splitFft' ? mainPlotH : plotH;
+      if (viewMode !== 'xy' && activeChs.length > 0) {
+        const c1x = padL + cursor1 * plotW;
+        const c2x = padL + cursor2 * plotW;
         ctx.save();
         ctx.setLineDash([4, 3]);
         ctx.strokeStyle = theme.accent;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(c1x, 6);
-        ctx.lineTo(c1x, H - 18);
-        ctx.moveTo(c2x, 6);
-        ctx.lineTo(c2x, H - 18);
+        ctx.moveTo(c1x, padT);
+        ctx.lineTo(c1x, padT + cursorH);
+        ctx.moveTo(c2x, padT);
+        ctx.lineTo(c2x, padT + cursorH);
         ctx.stroke();
         ctx.restore();
 
-        const drawCursorTag = (tag: string, cx: number) => {
-          const tx = Math.max(18, Math.min(W - 18, cx));
-          const ty = H - 30;
+        for (const [tag, cx] of [['X1', c1x], ['X2', c2x]] as const) {
+          const tx = Math.max(padL + 12, Math.min(padL + plotW - 12, cx));
+          const ty = padT + cursorH - 14;
           ctx.fillStyle = theme.surface;
           ctx.strokeStyle = theme.accent;
           ctx.lineWidth = 1;
           ctx.fillRect(tx - 11, ty, 22, 12);
           ctx.strokeRect(tx - 11, ty, 22, 12);
           ctx.fillStyle = theme.accent;
-          ctx.font = '700 9px var(--font-mono), monospace';
+          ctx.font = '700 8.5px var(--font-mono), monospace';
           ctx.textAlign = 'center';
           ctx.fillText(tag, tx, ty + 9);
-        };
-        drawCursorTag('C1', c1x);
-        drawCursorTag('C2', c2x);
+        }
 
-        const cCh = src.active[selectedCh] ? selectedCh : activeChs[0];
-        const buf = analyzed[cCh]!.samples;
+        const cCh = frame.active[selectedCh] ? selectedCh : activeChs[0];
+        const buf = frame.samples[cCh];
         const i1 = Math.max(0, Math.min(n - 1, Math.round(cursor1 * (n - 1))));
         const i2 = Math.max(0, Math.min(n - 1, Math.round(cursor2 * (n - 1))));
         dvCursors = (buf[i2] ?? 0) - (buf[i1] ?? 0);
       }
 
-      // Footer timebase readout on canvas bottom (skipped in FFT mode where Nyquist occupies right tick)
-      const totalSpanT = n * dt;
-      if (viewMode !== 'fft') {
-        ctx.fillStyle = theme.textMuted;
-        ctx.font = '10px var(--font-mono), monospace';
-        ctx.textAlign = 'right';
-        ctx.fillText(
-          `${acqState === 'hold' ? 'HOLD · ' : acqState === 'single' ? 'ARMED · ' : ''}${formatSiValue(totalSpanT / 10, 's/div', 2)} (${n} pts)`,
-          W - 8,
-          H - 4
-        );
-      }
+      // 4. Bottom Live Measurement Tray
+      const selChIdx = frame.active[selectedCh] ? selectedCh : (activeChs[0] ?? 0);
+      const st = statsAll[selChIdx];
+      const phaseDeg = frame.active[0] && frame.active[1] ? measurePhaseDeg(frame.samples[0], frame.samples[1], frame.dt) : null;
+      const dtCursors = Math.abs(cursor2 - cursor1) * n * frame.dt;
+
+      const trayRow1 = [
+        `C${selChIdx + 1} Freq:${st.freqHz > 0 ? formatSiValue(st.freqHz, 'Hz', 2) : '—'}`,
+        `T:${st.periodS > 0 ? formatSiValue(st.periodS, 's', 2) : '—'}`,
+        `Vpp:${formatSiValue(st.vpp, 'V', 2)}`,
+        `RMS:${formatSiValue(st.rms, 'V', 2)}`,
+        `Duty:${st.dutyPct > 0 ? `${st.dutyPct.toFixed(1)}%` : '—'}`,
+        `Rise:${st.riseTimeS > 0 ? formatSiValue(st.riseTimeS, 's', 2) : '—'}`
+      ].join(' · ');
+
+      const trayRow2 = [
+        phaseDeg !== null ? `Phase(1→2):${phaseDeg.toFixed(1)}°` : 'Phase:—',
+        `ΔX:${formatSiValue(dtCursors, 's', 2)}`,
+        `1/ΔX:${dtCursors > 1e-12 ? formatSiValue(1 / dtCursors, 'Hz', 2) : '—'}`,
+        `ΔY:${formatSiValue(dvCursors, 'V', 2)}`
+      ].join(' · ');
+
+      ctx.fillStyle = theme.textPrimary;
+      ctx.font = '600 9.5px var(--font-mono), monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(trayRow1, padL, H - 18, Math.max(40, W - padL - 8));
+      ctx.fillStyle = theme.textSecondary;
+      ctx.fillText(trayRow2, padL, H - 6, Math.max(40, W - padL - 8));
+
       ctx.restore();
 
-      // Sync gear button overlays without unnecessary React renders
-      const gKey = newStripGears.map((g) => `${g.ch}:${g.left}:${g.top}`).join('|');
-      if (gKey !== gearKeyRef.current) {
-        gearKeyRef.current = gKey;
-        setStripGears(newStripGears);
-      }
-
-      const dtCursors = Math.abs(cursor2 - cursor1) * totalSpanT;
       const nowMs = performance.now();
       if (nowMs - lastSummaryAtRef.current >= 160) {
         lastSummaryAtRef.current = nowMs;
         setSummary({
-          dt,
+          dt: frame.dt,
+          trigStatus: frame.trigStatus,
+          activeFlags: frame.active,
+          labels: frame.labels,
+          vDivs: effectiveVDiv,
+          trigMinV: frame.trigRange[0],
+          trigMaxV: frame.trigRange[1],
+          selStats: st,
+          phaseDeg,
           dtCursors,
-          dvCursors,
-          trigVolts,
-          activeFlags: [0, 1, 2, 3].map((ch) => Boolean(src.active[ch])),
-          labels: [0, 1, 2, 3].map((ch) => src.labels[ch] || `CH${ch + 1}`),
-          chStats: [0, 1, 2, 3].map((ch) => {
-            const st = analyzed[ch]?.stats;
-            return {
-              vpp: st?.vpp ?? 0,
-              rms: st?.rms ?? 0,
-              freqHz: st?.freqHz ?? 0,
-              dutyPct: st?.dutyPct ?? 0,
-              vPerDiv: effectiveVDiv[ch]
-            };
-          }),
-          fftPeakHz,
-          fftThd
+          dvCursors
         });
       }
     }, 33);
 
     return () => clearInterval(timer);
   }, [
-    acqState,
     chConfigs,
     cursor1,
     cursor2,
+    delayDiv,
     externalTran,
-    hPosPct,
-    horizSamples,
+    hfReject,
+    holdoffPct,
     mathMode,
+    persist,
+    running,
     selectedCh,
-    snapshotStore,
     store,
-    trigMode,
-    trigPct,
+    sweepMode,
+    trigEdge,
+    trigLevelV,
     trigSrc,
-    viewMode
+    viewMode,
+    windowSamples
   ]);
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16);
-    const norm = Math.max(0, Math.min(1, relX));
-    const px1 = Math.abs(norm - cursor1) * rect.width;
-    const px2 = Math.abs(norm - cursor2) * rect.width;
+    const plotW = Math.max(40, rect.width - 38);
+    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left - 22) / plotW));
+    const px1 = Math.abs(norm - cursor1) * plotW;
+    const px2 = Math.abs(norm - cursor2) * plotW;
     if (px1 <= 12 || px1 <= px2) {
       dragCursorRef.current = 1;
       setCursor1(norm);
@@ -866,8 +886,8 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
     const which = dragCursorRef.current;
     if (!which) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left - 8) / Math.max(1, rect.width - 16);
-    const norm = Math.max(0, Math.min(1, relX));
+    const plotW = Math.max(40, rect.width - 38);
+    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left - 22) / plotW));
     if (which === 1) setCursor1(norm);
     else setCursor2(norm);
   };
@@ -887,30 +907,33 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
     if (e.shiftKey) {
       const cfg = chConfigs[selectedCh];
       const factor = e.deltaY > 0 ? 1.25 : 0.8;
-      const next = Math.max(0.01, Math.min(20000, cfg.vPerDiv * factor));
-      updateChannel(selectedCh, { autoScale: false, vPerDiv: next });
+      updateChannel(selectedCh, {
+        autoScale: false,
+        vPerDiv: Math.max(0.01, Math.min(20000, cfg.vPerDiv * factor))
+      });
     } else {
       const factor = e.deltaY > 0 ? 1.2 : 0.83;
-      setHorizSamples((prev) => Math.max(64, Math.min(4096, Math.round(prev * factor))));
+      setWindowSamples((prev) => Math.max(64, Math.min(2048, Math.round(prev * factor))));
     }
   };
 
   const selCfg = chConfigs[selectedCh];
-  const selStats = summary.chStats[selectedCh];
-  const vLogVal = Math.max(MIN_LOG_V, Math.min(MAX_LOG_V, Math.log10(Math.max(0.01, selCfg.vPerDiv))));
-  const hSweepTime = horizSamples * Math.max(1e-12, summary.dt || store.scopeSampleDt);
-  const popoverCh = openGearCh;
-  const popCfg = popoverCh !== null ? chConfigs[popoverCh] : null;
-  const popHasProbe = popoverCh !== null && Boolean(probes?.some((p) => p.channel === popoverCh + 1));
-  const activeGear = popoverCh !== null ? stripGears.find((g) => g.ch === popoverCh) : undefined;
-  const popoverLeft = Math.min(
-    Math.max(8, activeGear?.left ?? 10),
-    Math.max(8, (wrapRef.current?.clientWidth ?? 500) - 248)
+  const selVDiv = selCfg.autoScale ? summary.vDivs[selectedCh] : selCfg.vPerDiv;
+  const vLogVal = Math.max(MIN_LOG_V, Math.min(MAX_LOG_V, Math.log10(Math.max(0.01, selVDiv))));
+  const trigVDiv = chConfigs[trigSrc].autoScale ? summary.vDivs[trigSrc] : chConfigs[trigSrc].vPerDiv;
+  const trigRangeHalf = Math.max(
+    trigVDiv * 4,
+    Math.abs(summary.trigMaxV) * 1.15,
+    Math.abs(summary.trigMinV) * 1.15,
+    Math.abs(trigLevelV) * 1.15,
+    0.5
   );
+  const timePerDivS = (Math.max(64, windowSamples) * Math.max(1e-12, summary.dt || store.scopeSampleDt)) / 10;
+  const hasSelectedProbe = Boolean(probes?.some((p) => p.channel === selectedCh + 1));
 
   return (
     <div className="dock-body">
-      <div className="dock-canvas-wrap" ref={wrapRef}>
+      <div className="dock-canvas-wrap">
         <canvas
           ref={canvasRef}
           className="canvas-layer"
@@ -920,363 +943,336 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           onPointerUp={handleCanvasPointerUp}
           onWheel={handleCanvasWheel}
         />
-
-        {stripGears.map((g) => (
-          <button
-            key={g.ch}
-            type="button"
-            className="scope-strip-gear"
-            aria-expanded={openGearCh === g.ch}
-            title={`Configure ${g.label} (CH${g.ch + 1})`}
-            style={{ left: g.left, top: g.top }}
-            onClick={(e) => {
-              e.stopPropagation();
-              setSelectedCh(g.ch);
-              setOpenGearCh((prev) => (prev === g.ch ? null : g.ch));
-            }}
-          >
-            <Settings size={12} />
-          </button>
-        ))}
-
-        {popoverCh !== null && popCfg && (
-          <div className="scope-strip-popover" style={{ left: popoverLeft, bottom: 32 }} onClick={(e) => e.stopPropagation()}>
-            <div className="scope-popover-head">
-              <span>CH{popoverCh + 1}: {summary.labels[popoverCh]}</span>
-              <button
-                type="button"
-                className="btn btn-ghost scope-tiny-btn"
-                onClick={() => setOpenGearCh(null)}
-                aria-label="Close channel settings"
-              >
-                <X size={12} />
-              </button>
-            </div>
-
-            <div className="scope-btn-row">
-              <button
-                type="button"
-                className="btn scope-tiny-btn"
-                aria-pressed={popCfg.visible}
-                onClick={() => updateChannel(popoverCh, { visible: !popCfg.visible })}
-              >
-                {popCfg.visible ? 'Visible' : 'Hidden'}
-              </button>
-              <button
-                type="button"
-                className="btn scope-tiny-btn"
-                aria-pressed={popCfg.autoScale}
-                onClick={() => updateChannel(popoverCh, { autoScale: !popCfg.autoScale })}
-              >
-                Auto
-              </button>
-              <button
-                type="button"
-                className="btn scope-tiny-btn"
-                aria-pressed={popCfg.invert}
-                onClick={() => updateChannel(popoverCh, { invert: !popCfg.invert })}
-              >
-                Invert
-              </button>
-            </div>
-
-            <div className="scope-btn-row">
-              {(['DC', 'AC', 'GND'] as const).map((cp) => (
-                <button
-                  key={cp}
-                  type="button"
-                  className="btn scope-tiny-btn"
-                  style={{ flex: 1 }}
-                  aria-pressed={popCfg.coupling === cp}
-                  onClick={() => updateChannel(popoverCh, { coupling: cp })}
-                >
-                  {cp}
-                </button>
-              ))}
-            </div>
-
-            <div className="field-group">
-              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Vert Scale</span>
-                <span className="mono">{formatSiValue(popCfg.autoScale ? summary.chStats[popoverCh].vPerDiv : popCfg.vPerDiv, 'V/div', 2)}</span>
-              </label>
-              <input
-                type="range"
-                min={MIN_LOG_V}
-                max={MAX_LOG_V}
-                step={0.05}
-                value={Math.max(MIN_LOG_V, Math.min(MAX_LOG_V, Math.log10(Math.max(0.01, popCfg.vPerDiv))))}
-                onChange={(e) => updateChannel(popoverCh, { autoScale: false, vPerDiv: Number((10 ** Number(e.target.value)).toPrecision(3)) })}
-              />
-            </div>
-
-            <div className="field-group">
-              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>Y Offset</span>
-                <span className="mono">{popCfg.offsetDiv.toFixed(1)} div</span>
-              </label>
-              <input
-                type="range"
-                min={-3}
-                max={3}
-                step={0.2}
-                value={popCfg.offsetDiv}
-                onChange={(e) => updateChannel(popoverCh, { offsetDiv: Number(e.target.value) })}
-              />
-            </div>
-
-            <div className="scope-btn-row">
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showMax} onClick={() => updateChannel(popoverCh, { showMax: !popCfg.showMax })}>Max</button>
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showMin} onClick={() => updateChannel(popoverCh, { showMin: !popCfg.showMin })}>Min</button>
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showRms} onClick={() => updateChannel(popoverCh, { showRms: !popCfg.showRms })}>RMS</button>
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showFreq} onClick={() => updateChannel(popoverCh, { showFreq: !popCfg.showFreq })}>Freq</button>
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showDuty} onClick={() => updateChannel(popoverCh, { showDuty: !popCfg.showDuty })}>Duty</button>
-            </div>
-
-            <div className="scope-btn-row">
-              <button
-                type="button"
-                className="btn scope-tiny-btn"
-                style={{ flex: 1 }}
-                onClick={() => updateChannel(popoverCh, { offsetDiv: 0, autoScale: true, invert: false, coupling: 'DC' })}
-              >
-                Reset Ch
-              </button>
-              {popHasProbe && onRemoveProbe && (
-                <button
-                  type="button"
-                  className="btn btn-danger scope-tiny-btn"
-                  onClick={() => {
-                    onRemoveProbe(popoverCh + 1);
-                    setOpenGearCh(null);
-                  }}
-                >
-                  Remove
-                </button>
-              )}
-            </div>
-          </div>
-        )}
       </div>
 
       <div className="dock-controls">
-        {/* Acquisition Bar */}
+        {/* Always-visible DSO Acquisition Transport */}
         <div className="scope-btn-row">
           <button
             type="button"
             className="btn scope-tiny-btn"
             style={{ flex: 1 }}
-            aria-pressed={acqState === 'hold'}
-            onClick={toggleAcqHold}
+            aria-pressed={!running}
+            onClick={() => {
+              setSweepMode((m) => (m === 'single' ? 'auto' : m));
+              setRunning((v) => !v);
+            }}
           >
-            {acqState === 'hold' ? <Play size={11} /> : <Pause size={11} />}
-            {acqState === 'hold' ? 'Run' : 'Hold'}
+            {running ? <Pause size={11} /> : <Play size={11} />}
+            {running ? 'Stop' : 'Run'}
           </button>
           <button
             type="button"
             className="btn scope-tiny-btn"
-            aria-pressed={acqState === 'single'}
-            onClick={triggerSingleShot}
+            aria-pressed={sweepMode === 'single'}
+            onClick={handleSingleShot}
           >
             Single
           </button>
           <button
             type="button"
             className="btn scope-tiny-btn"
-            onClick={handleAutoSet}
-            title="Auto-range vertical scales and timebase"
+            onClick={handleAutoScale}
+            title="Keysight AutoScale: lock trigger, 50% level, ~3 periods & V/div"
           >
             <Crosshair size={11} />
-            Auto
+            AutoScale
           </button>
         </div>
 
-        {/* View Modes */}
-        <div className="scope-btn-row">
+        {/* 3 Zero-Scroll Bench Sub-Tabs */}
+        <div className="dso-subtabs" role="tablist">
           {([
-            ['strips', 'Strips'],
-            ['stacked', 'Stack'],
-            ['overlay', 'Overlay'],
-            ['xy', 'X-Y'],
-            ['fft', 'FFT']
-          ] as const).map(([m, lbl]) => (
+            ['trig', 'Trig'],
+            ['ch', 'Ch'],
+            ['horiz', 'Horiz']
+          ] as const).map(([id, lbl]) => (
             <button
-              key={m}
+              key={id}
               type="button"
-              className="btn scope-tiny-btn"
-              style={{ flex: 1 }}
-              aria-pressed={viewMode === m}
-              onClick={() => setViewMode(m)}
+              role="tab"
+              aria-selected={subTab === id}
+              className={`dso-subtab ${subTab === id ? 'active' : ''}`}
+              onClick={() => setSubTab(id)}
             >
               {lbl}
             </button>
           ))}
         </div>
 
-        {/* Channel Selector Pills */}
-        <div className="scope-ch-pills">
-          {[0, 1, 2, 3].map((ch) => {
-            const active = summary.activeFlags[ch];
-            const cfg = chConfigs[ch];
-            return (
-              <button
-                key={ch}
-                type="button"
-                className={`scope-ch-pill ${selectedCh === ch ? 'selected' : ''} ${!active || !cfg.visible ? 'dim' : ''}`}
-                onClick={() => setSelectedCh(ch)}
-                onDoubleClick={() => updateChannel(ch, { visible: !cfg.visible })}
-                title={`${summary.labels[ch]} (double-click to toggle visibility)`}
+        {subTab === 'trig' && (
+          <>
+            <div className="scope-btn-row">
+              {(['auto', 'normal'] as const).map((sm) => (
+                <button
+                  key={sm}
+                  type="button"
+                  className="btn scope-tiny-btn"
+                  style={{ flex: 1, textTransform: 'capitalize' }}
+                  aria-pressed={sweepMode === sm}
+                  onClick={() => {
+                    setSweepMode(sm);
+                    if (!running) setRunning(true);
+                  }}
+                >
+                  {sm}
+                </button>
+              ))}
+              {([
+                ['rising', '↑'],
+                ['falling', '↓'],
+                ['either', '↕']
+              ] as const).map(([ed, sym]) => (
+                <button
+                  key={ed}
+                  type="button"
+                  className="btn scope-tiny-btn"
+                  aria-pressed={trigEdge === ed}
+                  onClick={() => setTrigEdge(ed)}
+                  title={`Trigger edge: ${ed}`}
+                >
+                  {sym}
+                </button>
+              ))}
+            </div>
+
+            <div className="scope-btn-row">
+              <select
+                className="text-input"
+                style={{ flex: 1 }}
+                value={trigSrc}
+                onChange={(e) => setTrigSrc(Number(e.target.value))}
               >
-                C{ch + 1}
+                <option value={0}>Src: CH1</option>
+                <option value={1}>Src: CH2</option>
+                <option value={2}>Src: CH3</option>
+                <option value={3}>Src: CH4</option>
+              </select>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                onClick={handleSet50Pct}
+                title="Set trigger level to 50% midpoint of signal"
+              >
+                50%
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={hfReject}
+                onClick={() => setHfReject((v) => !v)}
+                title="Enable 5-tap HF Reject trigger filter"
+              >
+                HF Rej
+              </button>
+            </div>
 
-        {/* Selected Channel Quick Controls */}
-        <div className="scope-btn-row">
-          <button
-            type="button"
-            className="btn scope-tiny-btn"
-            aria-pressed={selCfg.autoScale}
-            onClick={() => updateChannel(selectedCh, { autoScale: !selCfg.autoScale })}
-          >
-            Auto
-          </button>
-          <button
-            type="button"
-            className="btn scope-tiny-btn"
-            onClick={() => updateChannel(selectedCh, { coupling: selCfg.coupling === 'DC' ? 'AC' : selCfg.coupling === 'AC' ? 'GND' : 'DC' })}
-          >
-            {selCfg.coupling}
-          </button>
-          <button
-            type="button"
-            className="btn scope-tiny-btn"
-            aria-pressed={selCfg.invert}
-            onClick={() => updateChannel(selectedCh, { invert: !selCfg.invert })}
-          >
-            Inv
-          </button>
-          <button
-            type="button"
-            className="btn scope-tiny-btn"
-            onClick={() => setOpenGearCh((p) => (p === selectedCh ? null : selectedCh))}
-            title="Open selected channel popover"
-          >
-            <Settings size={11} />
-          </button>
-        </div>
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Trig Level</span>
+                <span className="mono">{formatSiValue(trigLevelV, 'V', 2)}</span>
+              </label>
+              <input
+                type="range"
+                min={-trigRangeHalf}
+                max={trigRangeHalf}
+                step={trigRangeHalf / 80}
+                value={Math.max(-trigRangeHalf, Math.min(trigRangeHalf, trigLevelV))}
+                onChange={(e) => setTrigLevelV(Number(Number(e.target.value).toPrecision(3)))}
+              />
+            </div>
 
-        <div className="field-group">
-          <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>C{selectedCh + 1} Vert</span>
-            <span className="mono">{formatSiValue(selCfg.autoScale ? selStats.vPerDiv : selCfg.vPerDiv, 'V/div', 2)}</span>
-          </label>
-          <input
-            type="range"
-            min={MIN_LOG_V}
-            max={MAX_LOG_V}
-            step={0.05}
-            value={vLogVal}
-            onChange={(e) => updateChannel(selectedCh, { autoScale: false, vPerDiv: Number((10 ** Number(e.target.value)).toPrecision(3)) })}
-          />
-        </div>
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Holdoff</span>
+                <span className="mono">{holdoffPct}% ({formatSiValue((holdoffPct / 100) * timePerDivS * 10, 's', 2)})</span>
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={2}
+                value={holdoffPct}
+                onChange={(e) => setHoldoffPct(Number(e.target.value))}
+              />
+            </div>
+          </>
+        )}
 
-        <div className="field-group">
-          <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>Horiz Sweep</span>
-            <span className="mono">{formatSiValue(hSweepTime / 10, 's/div', 2)}</span>
-          </label>
-          <input
-            type="range"
-            min={64}
-            max={4096}
-            step={16}
-            value={horizSamples}
-            onChange={(e) => setHorizSamples(Number(e.target.value))}
-          />
-        </div>
+        {subTab === 'ch' && (
+          <>
+            <div className="scope-ch-pills">
+              {[0, 1, 2, 3].map((ch) => (
+                <button
+                  key={ch}
+                  type="button"
+                  className={`scope-ch-pill ${selectedCh === ch ? 'selected' : ''} ${!summary.activeFlags[ch] || !chConfigs[ch].enabled ? 'dim' : ''}`}
+                  onClick={() => setSelectedCh(ch)}
+                  title={summary.labels[ch]}
+                >
+                  C{ch + 1}
+                </button>
+              ))}
+            </div>
 
-        <div className="field-group">
-          <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>H-Pos Pan</span>
-            <span className="mono">{hPosPct}%</span>
-          </label>
-          <input
-            type="range"
-            min={-80}
-            max={0}
-            step={2}
-            value={hPosPct}
-            onChange={(e) => setHPosPct(Number(e.target.value))}
-          />
-        </div>
+            <div className="scope-btn-row">
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={selCfg.enabled}
+                onClick={() => updateChannel(selectedCh, { enabled: !selCfg.enabled })}
+              >
+                {selCfg.enabled ? 'On' : 'Off'}
+              </button>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={selCfg.autoScale}
+                onClick={() => updateChannel(selectedCh, { autoScale: !selCfg.autoScale })}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                onClick={() => updateChannel(selectedCh, { coupling: selCfg.coupling === 'DC' ? 'AC' : selCfg.coupling === 'AC' ? 'GND' : 'DC' })}
+              >
+                {selCfg.coupling}
+              </button>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={selCfg.invert}
+                onClick={() => updateChannel(selectedCh, { invert: !selCfg.invert })}
+              >
+                Inv
+              </button>
+              {hasSelectedProbe && onRemoveProbe && (
+                <button
+                  type="button"
+                  className="btn btn-danger scope-tiny-btn"
+                  onClick={() => onRemoveProbe(selectedCh + 1)}
+                  title="Remove probe from schematic"
+                >
+                  Del
+                </button>
+              )}
+            </div>
 
-        <div className="scope-btn-row">
-          <select className="text-input" style={{ flex: 1, minWidth: 68 }} value={trigMode} onChange={(e) => setTrigMode(e.target.value as 'free' | 'rising' | 'falling')}>
-            <option value="free">Free-Run</option>
-            <option value="rising">Trig ↑</option>
-            <option value="falling">Trig ↓</option>
-          </select>
-          <select className="text-input" style={{ width: 64 }} value={trigSrc} onChange={(e) => setTrigSrc(Number(e.target.value))}>
-            <option value={0}>CH1</option>
-            <option value={1}>CH2</option>
-            <option value={2}>CH3</option>
-            <option value={3}>CH4</option>
-          </select>
-        </div>
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>C{selectedCh + 1} Scale</span>
+                <span className="mono">{formatSiValue(selVDiv, 'V/div', 2)}</span>
+              </label>
+              <input
+                type="range"
+                min={MIN_LOG_V}
+                max={MAX_LOG_V}
+                step={0.05}
+                value={vLogVal}
+                onChange={(e) => updateChannel(selectedCh, { autoScale: false, vPerDiv: Number((10 ** Number(e.target.value)).toPrecision(3)) })}
+              />
+            </div>
 
-        <div className="field-group">
-          <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>Trig Level</span>
-            <span className="mono">{formatSiValue(summary.trigVolts, 'V', 2)}</span>
-          </label>
-          <input
-            type="range"
-            min={-100}
-            max={100}
-            step={2}
-            value={trigPct}
-            onChange={(e) => setTrigPct(Number(e.target.value))}
-          />
-        </div>
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Y-Pos Offset</span>
+                <span className="mono">{selCfg.offsetDiv.toFixed(1)} div</span>
+              </label>
+              <input
+                type="range"
+                min={-4}
+                max={4}
+                step={0.2}
+                value={selCfg.offsetDiv}
+                onChange={(e) => updateChannel(selectedCh, { offsetDiv: Number(e.target.value) })}
+              />
+            </div>
+          </>
+        )}
 
-        <div className="scope-btn-row">
-          <select className="text-input" style={{ flex: 1 }} value={mathMode} onChange={(e) => setMathMode(e.target.value as MathMode)}>
-            <option value="off">Math: Off</option>
-            <option value="diff">Math: CH1 − CH2</option>
-            <option value="add">Math: CH1 + CH2</option>
-            <option value="mul">Math: CH1 × CH2</option>
-          </select>
-          <button type="button" className="btn scope-tiny-btn" onClick={handleExportCsv} title="Export captured scope waveforms to CSV">
-            <Download size={11} />
-            CSV
-          </button>
-          <button type="button" className="btn scope-tiny-btn" onClick={handleExportPng} title="Save oscilloscope screenshot PNG">
-            <ImageIcon size={11} />
-            PNG
-          </button>
-        </div>
+        {subTab === 'horiz' && (
+          <>
+            <div className="scope-btn-row">
+              {([
+                ['main', 'Main'],
+                ['splitFft', 'Split FFT'],
+                ['lanes', 'Lanes'],
+                ['xy', 'X-Y']
+              ] as const).map(([m, lbl]) => (
+                <button
+                  key={m}
+                  type="button"
+                  className="btn scope-tiny-btn"
+                  style={{ flex: 1 }}
+                  aria-pressed={viewMode === m}
+                  onClick={() => setViewMode(m)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
 
-        <div className="scope-stats-grid mono">
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>C{selectedCh + 1} Vpp: {formatSiValue(selStats.vpp, 'V', 2)}</span>
-            <span>RMS: {formatSiValue(selStats.rms, 'V', 2)}</span>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>f: {selStats.freqHz > 0 ? formatSiValue(selStats.freqHz, 'Hz', 2) : '—'}</span>
-            <span>Duty: {selStats.dutyPct > 0 ? `${selStats.dutyPct.toFixed(1)}%` : '—'}</span>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>Δt: {formatSiValue(summary.dtCursors, 's', 2)}</span>
-            <span>1/Δt: {summary.dtCursors > 1e-12 ? formatSiValue(1 / summary.dtCursors, 'Hz', 2) : '—'}</span>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span>ΔV(C2−C1): {formatSiValue(summary.dvCursors, 'V', 2)}</span>
-            {viewMode === 'fft' && <span>THD: {summary.fftThd.toFixed(1)}%</span>}
-          </div>
-        </div>
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Timebase</span>
+                <span className="mono">{formatSiValue(timePerDivS, 's/div', 2)}</span>
+              </label>
+              <input
+                type="range"
+                min={64}
+                max={2048}
+                step={16}
+                value={windowSamples}
+                onChange={(e) => setWindowSamples(Number(e.target.value))}
+              />
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>H-Delay (T▼)</span>
+                <span className="mono">{delayDiv.toFixed(1)} div</span>
+              </label>
+              <input
+                type="range"
+                min={-3}
+                max={3}
+                step={0.2}
+                value={delayDiv}
+                onChange={(e) => setDelayDiv(Number(e.target.value))}
+              />
+            </div>
+
+            <div className="scope-btn-row">
+              <select className="text-input" style={{ flex: 1 }} value={mathMode} onChange={(e) => setMathMode(e.target.value as DsoMathMode)}>
+                <option value="off">Math: Off</option>
+                <option value="diff">Math: CH1 − CH2</option>
+                <option value="add">Math: CH1 + CH2</option>
+                <option value="mul">Math: CH1 × CH2</option>
+                <option value="ddt">Math: d/dt(CH1)</option>
+              </select>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={persist}
+                onClick={() => setPersist((v) => !v)}
+              >
+                Persist
+              </button>
+            </div>
+
+            <div className="scope-btn-row">
+              <button type="button" className="btn scope-tiny-btn" style={{ flex: 1 }} onClick={handleExportCsv}>
+                <Download size={11} />
+                CSV
+              </button>
+              <button type="button" className="btn scope-tiny-btn" style={{ flex: 1 }} onClick={handleExportPng}>
+                <ImageIcon size={11} />
+                PNG
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

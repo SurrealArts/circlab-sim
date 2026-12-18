@@ -69,7 +69,7 @@ export function App() {
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [showOpOverlays, setShowOpOverlays] = useState(false);
-  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('scope');
+  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('charts');
   const [fitSignal, setFitSignal] = useState(1);
   const [focusPoint, setFocusPoint] = useState<Point | null>(null);
   const [telemetry, setTelemetry] = useState<LiveComponentTelemetry | null>(null);
@@ -339,7 +339,7 @@ export function App() {
         onModeChange={(nextMode) => {
           setMode(nextMode);
           if (nextMode === 'analysis') {
-            if (instrumentTab === 'scope' || instrumentTab === 'dmm') setInstrumentTab('bode');
+            if (instrumentTab === 'charts' || instrumentTab === 'scope' || instrumentTab === 'dmm') setInstrumentTab('bode');
             void triggerAnalysisSuite(doc);
           }
         }}

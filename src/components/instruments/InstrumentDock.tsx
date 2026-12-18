@@ -4,9 +4,10 @@ import type { CircuitDocument } from '../../engine/model/types';
 import type { SimStore } from '../../store/simStore';
 import type { TranWorkerOutput } from '../../workers/analysisClient';
 import { DmmLogicPanel } from './DmmLogicPanel';
+import { LiveChartCanvas } from './LiveChartCanvas';
 import { ScopeCanvas } from './ScopeCanvas';
 
-export type InstrumentTab = 'scope' | 'bode' | 'dcfft' | 'dmm';
+export type InstrumentTab = 'charts' | 'scope' | 'bode' | 'dcfft' | 'dmm';
 
 interface InstrumentDockProps {
   doc: CircuitDocument;
@@ -41,7 +42,8 @@ export function InstrumentDock({
   const dragStartRef = useRef<{ y: number; h: number } | null>(null);
 
   const tabs: Array<{ id: InstrumentTab; label: string }> = [
-    { id: 'scope', label: 'Oscilloscope (4-Ch)' },
+    { id: 'charts', label: 'Live Charts' },
+    { id: 'scope', label: 'DSO (Triggered)' },
     { id: 'bode', label: 'Bode / RF Smith / Noise' },
     { id: 'dcfft', label: 'DC / MC / FFT & Math' },
     { id: 'dmm', label: 'DMM & Logic Analyzer' }
@@ -140,6 +142,13 @@ export function InstrumentDock({
 
       {!collapsed && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+          {activeTab === 'charts' && (
+            <LiveChartCanvas
+              store={store}
+              probes={doc.probes}
+              onRemoveProbe={onRemoveProbe}
+            />
+          )}
           {activeTab === 'scope' && (
             <ScopeCanvas
               store={store}
