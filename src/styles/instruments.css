@@ -142,3 +142,139 @@
     border-top: 1px solid var(--border-subtle);
   }
 }
+
+/* v1.0.2: Resizable dock & upgraded scope bench UI */
+.dock-resizer {
+  position: relative;
+  height: 6px;
+  cursor: ns-resize;
+  background: transparent;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  transition: background 0.12s;
+}
+
+.dock-resizer:hover,
+.dock-resizer.dragging {
+  background: var(--accent-soft);
+  border-top-color: var(--accent);
+}
+
+.dock-resizer::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  transform: translateX(-50%);
+  width: 36px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+.scope-strip-gear {
+  position: absolute;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0;
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
+}
+
+.scope-strip-gear:hover,
+.scope-strip-gear[aria-expanded='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--bg-surface);
+}
+
+.scope-strip-popover {
+  position: absolute;
+  z-index: 15;
+  width: 236px;
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 8px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11px;
+}
+
+.scope-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 5px;
+  font-weight: 700;
+}
+
+.scope-ch-pills {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.scope-ch-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-block-size: 22px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.scope-ch-pill.selected {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: var(--accent-soft);
+}
+
+.scope-ch-pill.dim {
+  opacity: 0.45;
+}
+
+.scope-btn-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.scope-tiny-btn {
+  min-block-size: 22px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.scope-stats-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}

@@ -68,7 +68,7 @@ export function App() {
   const [running, setRunning] = useState(true);
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [showOpOverlays, setShowOpOverlays] = useState(true);
+  const [showOpOverlays, setShowOpOverlays] = useState(false);
   const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('scope');
   const [fitSignal, setFitSignal] = useState(1);
   const [focusPoint, setFocusPoint] = useState<Point | null>(null);
@@ -300,6 +300,15 @@ export function App() {
     engine.loadCircuit(next, false);
   };
 
+  const handleRemoveProbe = (channel: number) => {
+    const next: CircuitDocument = {
+      ...doc,
+      probes: doc.probes.filter((p) => p.channel !== channel)
+    };
+    commitDoc(next, true);
+    engine.loadCircuit(next, false);
+  };
+
   const handleAddTuneSlider = (compId: string, paramKey: string) => {
     const comp = doc.components.find((c) => c.id === compId);
     if (!comp) return;
@@ -449,6 +458,7 @@ export function App() {
             activeTab={instrumentTab}
             onChangeTab={setInstrumentTab}
             tranOverlay={mode === 'analysis' ? tranResult : null}
+            onRemoveProbe={handleRemoveProbe}
             bodePanel={
               <RfBodeCanvas
                 acResult={acResult}

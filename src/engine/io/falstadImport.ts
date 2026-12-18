@@ -1,3 +1,4 @@
+import { getComponentBounds } from '../../canvas/symbols';
 import { compileTopology } from '../compiler/topology';
 import { getComponentPins, getPinWorldPos } from '../model/subcircuit';
 import type { CircuitDocument, ComponentInstance, NetLabel, Point, ProbeDef, TuneSliderDef, WireSegment } from '../model/types';
@@ -140,7 +141,10 @@ function bridgePinToCoord(b: ImportBuilder, comp: ComponentInstance, pinIdx: num
   const pin = pins[pinIdx];
   if (!pin) return;
   const wp = getPinWorldPos(comp, pin);
-  if (wp.x !== target.x || wp.y !== target.y) {
+  if (wp.x !== target.x && wp.y !== target.y) {
+    // Orthogonal L-bend keeps scaled Pin->Node bridges clean with zero diagonal clutter
+    b.wires.push({ id: b.nextId('w'), points: [{ x: target.x, y: target.y }, { x: target.x, y: wp.y }, wp] });
+  } else if (wp.x !== target.x || wp.y !== target.y) {
     b.wires.push({ id: b.nextId('w'), points: [{ x: target.x, y: target.y }, wp] });
   }
 }
@@ -207,7 +211,28 @@ interface RawElement {
   tokens: string[];
 }
 
-function ingestElement(b: ImportBuilder, el: RawElement): void {
+function hasComponentBodyOverlap(comps: ComponentInstance[]): boolean {
+  const nonGnd = comps.filter((c) => c.type !== 'ground' && c.type !== 'noConnect' && c.type !== 'textNote');
+  const boxes = nonGnd.map((c) => {
+    const raw = getComponentBounds(c);
+    const rot90 = c.rotation === 90 || c.rotation === 270;
+    const w = (rot90 ? raw.h : raw.w) + 6;
+    const h = (rot90 ? raw.w : raw.h) + 6;
+    return { x1: c.x - w * 0.5, y1: c.y - h * 0.5, x2: c.x + w * 0.5, y2: c.y + h * 0.5 };
+  });
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      if (a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function ingestElement(b: ImportBuilder, el: RawElement, coordScale = 1): void {
   const { code, x1, y1, x2, y2, flags, attrs, tokens } = el;
   const getNum = (attrName: string, tokIdx: number, fallback: number): number => {
     if (attrs[attrName] !== undefined) {
@@ -328,9 +353,9 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       const flip = (flags & 16) ? -1 : 1;
       const polarity = (flags & 4) ? -1 : 1;
       const p2 = isVert ? { x: x1, y: y2 } : { x: x2, y: y1 };
-      const defaultW = isVert ? -Math.max(32, Math.abs(x2 - x1)) : Math.max(32, Math.abs(y2 - y1));
+      const defaultW = isVert ? -Math.max(32, Math.abs(x2 - x1) / coordScale) : Math.max(32, Math.abs(y2 - y1) / coordScale);
       const wiAttr = attrs.wi !== undefined ? Number(attrs.wi) : NaN;
-      const width = Number.isFinite(wiAttr) && wiAttr !== 0 ? wiAttr : defaultW;
+      const width = (Number.isFinite(wiAttr) && wiAttr !== 0 ? wiAttr : defaultW) * coordScale;
 
       const dx = p2.x - x1;
       const dy = p2.y - y1;
@@ -421,7 +446,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
       const nx = dy / dn;
       const ny = -dx / dn;
-      const hs = 16 * dsign * ((flags & 8) ? -1 : 1);
+      const hs = 16 * coordScale * dsign * ((flags & 8) ? -1 : 1);
       const pT0 = { x: snap16(x2 + hs * nx), y: snap16(y2 + hs * ny) };
       const pT1 = { x: snap16(x2 - hs * nx), y: snap16(y2 - hs * ny) };
       const rot: 0 | 90 | 180 | 270 = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 0 : 180) : (dy >= 0 ? 90 : 270);
@@ -480,7 +505,6 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       bridgePinToCoord(b, comp, 1, { x: x1, y: y1 }); // '-'
 
       const netName = `VIN${b.srcNetIdx++}`;
-      b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x2, y: y2 });
       rec = { compId: comp.id, netName, pos: { x: x2, y: y2 } };
       break;
     }
@@ -519,7 +543,6 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
         };
         b.comps.push(comp);
         const netName = `CLK_${comp.refDes}`;
-        b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
         rec = { compId: comp.id, netName, pos: { x: x1, y: y1 } };
       } else {
         const comp: ComponentInstance = {
@@ -542,7 +565,6 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
         };
         b.comps.push(comp, gnd);
         const netName = `VIN${b.srcNetIdx++}`;
-        b.netLabels.push({ id: b.nextId('nl'), name: netName, x: x1, y: y1 });
         rec = { compId: comp.id, netName, pos: { x: x1, y: y1 } };
       }
       break;
@@ -560,7 +582,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
 
     case 'a': {
       // CircuitJS1 Op-Amp: f&1=FLAG_SWAP, f&2=FLAG_SMALL (8px vs 16px)
-      const opH = (flags & 2) ? 8 : 16;
+      const opH = ((flags & 2) ? 8 : 16) * coordScale;
       const swap = (flags & 1) !== 0;
       const geom = addThreePinBasis(b, x1, y1, x2, y2, opH, swap);
       const ma = getNum('ma', 0, 15);
@@ -601,7 +623,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       const dy = y2 - y1;
       const dn = Math.max(1, Math.hypot(dx, dy));
       const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
-      const hs2 = 16 * dsign * ((flags & 1) ? -1 : 1) * (isPnp ? -1 : 1);
+      const hs2 = 16 * coordScale * dsign * ((flags & 1) ? -1 : 1) * (isPnp ? -1 : 1);
       const nx = dy / dn;
       const ny = -dx / dn;
       const pC = { x: snap16(x2 + hs2 * nx), y: snap16(y2 + hs2 * ny) };
@@ -633,7 +655,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       const dy = y2 - y1;
       const dn = Math.max(1, Math.hypot(dx, dy));
       const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
-      const hs2 = 16 * dsign * ((flags & 8) ? -1 : 1);
+      const hs2 = 16 * coordScale * dsign * ((flags & 8) ? -1 : 1);
       const nx = dy / dn;
       const ny = -dx / dn;
       const pTop = { x: snap16(x2 + hs2 * nx), y: snap16(y2 + hs2 * ny) };
@@ -1130,7 +1152,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
     case 'tt':
     case 'TappedTransformer': {
       const flip = (flags & 1) ? -1 : 1;
-      const hs = 32 * flip;
+      const hs = 32 * coordScale * flip;
       const dx = x2 - x1;
       const dy = y2 - y1;
       const dn = Math.max(1, Math.hypot(dx, dy));
@@ -1510,6 +1532,9 @@ function addScopeFromIndex(b: ImportBuilder, elmIdx: number, isCurrent: boolean,
 
   if (rec.netName) {
     if (b.probes.some((p) => p.kind === 'voltage' && p.targetA === rec.netName)) return;
+    if (rec.pos && !b.netLabels.some((nl) => nl.name === rec.netName)) {
+      b.netLabels.push({ id: b.nextId('nl'), name: rec.netName, x: rec.pos.x, y: rec.pos.y });
+    }
     b.probes.push({
       id: b.nextId('pr'),
       channel: ch,
@@ -1536,12 +1561,7 @@ function addScopeFromIndex(b: ImportBuilder, elmIdx: number, isCurrent: boolean,
 
 const SKIP_XML_TAGS = new Set(['dm', 'tm', 'mm', 'rlm', 'clm', 'plm', 'ccm', 'o', 'adj', 'h']);
 
-function importFalstadXml(xmlText: string): CircuitDocument {
-  const root = parseSimpleXml(xmlText);
-  if (!root || root.tag !== 'cir') {
-    throw new Error('Invalid Falstad XML: missing <cir> root element.');
-  }
-
+function importFalstadXmlPass(root: ParsedXmlNode, coordScale: 1 | 2): CircuitDocument {
   const b = createImportBuilder();
   const ts = Number(root.attrs.ts);
   const metaScopes: ParsedXmlNode[] = [];
@@ -1558,7 +1578,7 @@ function importFalstadXml(xmlText: string): CircuitDocument {
     }
     if (SKIP_XML_TAGS.has(child.tag)) continue;
 
-    const coords = (child.attrs.x ?? '0 0 0 0').trim().split(/\s+/).map((v) => snap16(Number(v) || 0));
+    const coords = (child.attrs.x ?? '0 0 0 0').trim().split(/\s+/).map((v) => snap16((Number(v) || 0) * coordScale));
     const [x1 = 0, y1 = 0, x2 = x1, y2 = y1] = coords;
     const flags = Number(child.attrs.f ?? 0) || 0;
     ingestElement(b, {
@@ -1570,7 +1590,7 @@ function importFalstadXml(xmlText: string): CircuitDocument {
       flags,
       attrs: child.attrs,
       tokens: []
-    });
+    }, coordScale);
   }
 
   for (const sc of metaScopes) {
@@ -1621,17 +1641,19 @@ function importFalstadXml(xmlText: string): CircuitDocument {
   };
 }
 
-/**
- * Unified Falstad importer supporting both modern XML/HTML `<cir>...</cir>` exports
- * and classic `$ 1 ...` text circuit dumps.
- */
-export function importFalstad(text: string): CircuitDocument {
-  const trimmed = text.trim();
-  if (trimmed.startsWith('<')) {
-    return importFalstadXml(trimmed);
+function importFalstadXml(xmlText: string): CircuitDocument {
+  const root = parseSimpleXml(xmlText);
+  if (!root || root.tag !== 'cir') {
+    throw new Error('Invalid Falstad XML: missing <cir> root element.');
   }
+  const pass1 = importFalstadXmlPass(root, 1);
+  if (hasComponentBodyOverlap(pass1.components)) {
+    return importFalstadXmlPass(root, 2);
+  }
+  return pass1;
+}
 
-  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+function importFalstadTextPass(lines: string[], coordScale: 1 | 2): CircuitDocument {
   const b = createImportBuilder();
   const pendingScopes: Array<{ elmIdx: number; isCurrent: boolean }> = [];
 
@@ -1648,10 +1670,10 @@ export function importFalstad(text: string): CircuitDocument {
     const tok = line.split(/\s+/);
     if (tok.length < 6) continue;
     const code = tok[0];
-    const x1 = snap16(Number(tok[1]) || 0);
-    const y1 = snap16(Number(tok[2]) || 0);
-    const x2 = snap16(Number(tok[3]) || 0);
-    const y2 = snap16(Number(tok[4]) || 0);
+    const x1 = snap16((Number(tok[1]) || 0) * coordScale);
+    const y1 = snap16((Number(tok[2]) || 0) * coordScale);
+    const x2 = snap16((Number(tok[3]) || 0) * coordScale);
+    const y2 = snap16((Number(tok[4]) || 0) * coordScale);
     const flags = Number(tok[5]) || 0;
     ingestElement(b, {
       code,
@@ -1662,7 +1684,7 @@ export function importFalstad(text: string): CircuitDocument {
       flags,
       attrs: {},
       tokens: tok.slice(6)
-    });
+    }, coordScale);
   }
 
   for (const s of pendingScopes) {
@@ -1681,6 +1703,24 @@ export function importFalstad(text: string): CircuitDocument {
     directives: [],
     subcircuits: []
   };
+}
+
+/**
+ * Unified Falstad importer supporting both modern XML/HTML `<cir>...</cir>` exports
+ * and classic `$ 1 ...` text circuit dumps.
+ */
+export function importFalstad(text: string): CircuitDocument {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('<')) {
+    return importFalstadXml(trimmed);
+  }
+
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const pass1 = importFalstadTextPass(lines, 1);
+  if (hasComponentBodyOverlap(pass1.components)) {
+    return importFalstadTextPass(lines, 2);
+  }
+  return pass1;
 }
 
 export const importFalstadText = importFalstad;

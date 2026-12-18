@@ -1,7 +1,8 @@
-import { ChevronDown, ChevronUp } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronUp, Maximize2, Minimize2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CircuitDocument } from '../../engine/model/types';
 import type { SimStore } from '../../store/simStore';
+import type { TranWorkerOutput } from '../../workers/analysisClient';
 import { DmmLogicPanel } from './DmmLogicPanel';
 import { ScopeCanvas } from './ScopeCanvas';
 
@@ -13,10 +14,14 @@ interface InstrumentDockProps {
   selectedCompId: string | null;
   activeTab: InstrumentTab;
   onChangeTab: (t: InstrumentTab) => void;
-  bodePanel?: ReactNode;
-  dcFftPanel?: ReactNode;
-  tranOverlay?: { times: Float64Array; series: Array<{ label: string; values: Float64Array }> } | null;
+  tranOverlay: TranWorkerOutput | null;
+  onRemoveProbe?: (channel: number) => void;
+  bodePanel: ReactNode;
+  dcFftPanel: ReactNode;
 }
+
+const DEFAULT_DOCK_H = 290;
+const MIN_DOCK_H = 170;
 
 export function InstrumentDock({
   doc,
@@ -24,72 +29,129 @@ export function InstrumentDock({
   selectedCompId,
   activeTab,
   onChangeTab,
+  tranOverlay,
+  onRemoveProbe,
   bodePanel,
-  dcFftPanel,
-  tranOverlay
+  dcFftPanel
 }: InstrumentDockProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const [maximized, setMaximized] = useState(false);
+  const [dockHeight, setDockHeight] = useState(DEFAULT_DOCK_H);
+  const [dragging, setDragging] = useState(false);
+  const dragStartRef = useRef<{ y: number; h: number } | null>(null);
+
+  const tabs: Array<{ id: InstrumentTab; label: string }> = [
+    { id: 'scope', label: 'Oscilloscope (4-Ch)' },
+    { id: 'bode', label: 'Bode / RF Smith / Noise' },
+    { id: 'dcfft', label: 'DC / MC / FFT & Math' },
+    { id: 'dmm', label: 'DMM & Logic Analyzer' }
+  ];
+
+  const handleResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (collapsed) return;
+    e.preventDefault();
+    setMaximized(false);
+    setDragging(true);
+    dragStartRef.current = { y: e.clientY, h: dockHeight };
+  }, [collapsed, dockHeight]);
+
+  useEffect(() => {
+    if (!dragging) return;
+    const onMove = (e: PointerEvent) => {
+      const start = dragStartRef.current;
+      if (!start) return;
+      const maxH = Math.max(320, Math.round(window.innerHeight * 0.76));
+      const next = Math.max(MIN_DOCK_H, Math.min(maxH, start.h + (start.y - e.clientY)));
+      setDockHeight(next);
+    };
+    const onUp = () => {
+      setDragging(false);
+      dragStartRef.current = null;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [dragging]);
+
+  const effectiveHeight = collapsed
+    ? undefined
+    : maximized
+      ? '62dvh'
+      : `${dockHeight}px`;
 
   return (
-    <section className={`instrument-dock ${collapsed ? 'collapsed' : ''}`} aria-label="Virtual Bench Instruments">
+    <section
+      className={`instrument-dock ${collapsed ? 'collapsed' : ''}`}
+      style={collapsed ? undefined : { height: effectiveHeight, maxHeight: '78dvh' }}
+      aria-label="Virtual instruments dock"
+    >
+      {!collapsed && (
+        <div
+          className={`dock-resizer ${dragging ? 'dragging' : ''}`}
+          role="separator"
+          aria-orientation="horizontal"
+          title="Drag to resize instrument dock"
+          onPointerDown={handleResizePointerDown}
+        />
+      )}
       <div className="dock-header">
         <div className="dock-tabs" role="tablist">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === t.id}
+              className="tab-btn"
+              onClick={() => {
+                onChangeTab(t.id);
+                if (collapsed) setCollapsed(false);
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {!collapsed && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ minBlockSize: 22, padding: '2px 7px', fontSize: 11 }}
+              title={maximized ? 'Restore dock height' : 'Maximize dock height'}
+              onClick={() => setMaximized((v) => !v)}
+            >
+              {maximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+          )}
           <button
             type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === 'scope'}
-            onClick={() => { onChangeTab('scope'); setCollapsed(false); }}
+            className="btn btn-ghost"
+            style={{ minBlockSize: 22, padding: '2px 8px', fontSize: 11 }}
+            onClick={() => setCollapsed((v) => !v)}
           >
-            Oscilloscope (4-Ch)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === 'bode'}
-            onClick={() => { onChangeTab('bode'); setCollapsed(false); }}
-          >
-            Bode / RF Smith / Noise
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === 'dcfft'}
-            onClick={() => { onChangeTab('dcfft'); setCollapsed(false); }}
-          >
-            DC / MC / FFT &amp; Math
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="tab-btn"
-            aria-selected={activeTab === 'dmm'}
-            onClick={() => { onChangeTab('dmm'); setCollapsed(false); }}
-          >
-            DMM &amp; Logic Analyzer
+            {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </button>
         </div>
-
-        <button
-          type="button"
-          className="btn btn-icon"
-          style={{ minBlockSize: 24, minInlineSize: 24 }}
-          onClick={() => setCollapsed((c) => !c)}
-          title={collapsed ? 'Expand Instruments' : 'Collapse Instruments'}
-        >
-          {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-        </button>
       </div>
 
       {!collapsed && (
-        <>
-          {activeTab === 'scope' && <ScopeCanvas store={store} externalTran={tranOverlay} />}
-          {activeTab === 'bode' && (bodePanel ?? <div style={{ padding: 14, color: 'var(--text-secondary)' }}>Run Analysis (.ac) to inspect Bode, Smith Chart, and .noise.</div>)}
-          {activeTab === 'dcfft' && (dcFftPanel ?? <div style={{ padding: 14, color: 'var(--text-secondary)' }}>Run Analysis (.dc / .step / FFT) to inspect sweeps and harmonics.</div>)}
+        <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+          {activeTab === 'scope' && (
+            <ScopeCanvas
+              store={store}
+              externalTran={tranOverlay}
+              probes={doc.probes}
+              onRemoveProbe={onRemoveProbe}
+            />
+          )}
+          {activeTab === 'bode' && bodePanel}
+          {activeTab === 'dcfft' && dcFftPanel}
           {activeTab === 'dmm' && <DmmLogicPanel doc={doc} store={store} selectedCompId={selectedCompId} />}
-        </>
+        </div>
       )}
     </section>
   );

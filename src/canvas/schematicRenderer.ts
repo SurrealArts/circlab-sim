@@ -2,11 +2,46 @@ import { CompiledCircuit } from '../engine/compiler/topology';
 import { COMPONENT_CATALOG } from '../engine/model/catalog';
 import { getComponentPins, getPinWorldPos } from '../engine/model/subcircuit';
 import type { CircuitDocument, ComponentInstance, ComponentType, Point } from '../engine/model/types';
-import { formatSiValue } from '../engine/utils/si';
 import type { SimStore } from '../store/simStore';
 import { powerToColor, voltageToColor, type CanvasTheme } from './colors';
+import { computeSchematicLabelLayout, type SchematicLabelLayout } from './labelLayout';
 import { findWireJunctions, GRID_SIZE } from './router';
-import { drawComponentSymbol, formatComponentSubtitle, getComponentBounds } from './symbols';
+import { drawComponentSymbol, getComponentBounds } from './symbols';
+
+interface CachedLayoutEntry {
+  doc: CircuitDocument;
+  showOpOverlays: boolean;
+  compiled: CompiledCircuit | undefined;
+  timestamp: number;
+  layout: SchematicLabelLayout;
+}
+let cachedLayout: CachedLayoutEntry | null = null;
+
+function getCachedLabelLayout(
+  ctx: CanvasRenderingContext2D,
+  doc: CircuitDocument,
+  compiled: CompiledCircuit | undefined,
+  store: SimStore,
+  showOpOverlays: boolean
+): SchematicLabelLayout {
+  const now = performance.now();
+  if (
+    cachedLayout &&
+    cachedLayout.doc === doc &&
+    cachedLayout.showOpOverlays === showOpOverlays &&
+    cachedLayout.compiled === compiled &&
+    now - cachedLayout.timestamp < 250
+  ) {
+    return cachedLayout.layout;
+  }
+  const measure = (text: string, font: string) => {
+    ctx.font = font;
+    return ctx.measureText(text).width;
+  };
+  const layout = computeSchematicLabelLayout(doc, compiled, store, showOpOverlays, measure);
+  cachedLayout = { doc, showOpOverlays, compiled, timestamp: now, layout };
+  return layout;
+}
 
 export interface Viewport {
   panX: number;
@@ -232,33 +267,6 @@ export function renderActiveLayer(
       ctx.restore();
     }
 
-    // Component refDes & value label
-    if (comp.type !== 'ground' && comp.type !== 'noConnect' && comp.type !== 'textNote') {
-      const sub = formatComponentSubtitle(comp, doc.params);
-      ctx.font = '600 10.5px var(--font-mono), monospace';
-      ctx.fillStyle = theme.textSecondary;
-      ctx.textAlign = 'center';
-      ctx.fillText(comp.refDes, comp.x, comp.y - 22);
-      if (sub) {
-        ctx.font = '500 10px var(--font-mono), monospace';
-        ctx.fillStyle = theme.textMuted;
-        ctx.fillText(sub, comp.x, comp.y + 30);
-      }
-    }
-
-    // .op overlay badge (current & power)
-    if (opts.showOpOverlays && comp.type !== 'ground' && comp.type !== 'noConnect') {
-      const cur = store.componentCurrents.get(comp.id) ?? 0;
-      const pwr = store.componentPowers.get(comp.id) ?? 0;
-      if (Math.abs(cur) > 1e-7 || pwr > 1e-6) {
-        const txt = `${formatSiValue(cur, 'A', 2)} · ${formatSiValue(pwr, 'W', 2)}`;
-        ctx.font = '600 9.5px var(--font-mono), monospace';
-        ctx.fillStyle = theme.warn;
-        ctx.textAlign = 'center';
-        ctx.fillText(txt, comp.x, comp.y + 41);
-      }
-    }
-
     // Pin dots when hovered or wiring
     if (isHover || opts.wirePreview) {
       const pins = getComponentPins(comp, doc);
@@ -272,39 +280,70 @@ export function renderActiveLayer(
     }
   }
 
-  // 5. Net Labels & .op Node Voltage Badges
-  for (const nl of doc.netLabels) {
-    const nid = compiled?.coordNodeMap.get(`${Math.round(nl.x)},${Math.round(nl.y)}`) ?? 0;
-    const v = store.nodeVoltages[nid] ?? 0;
-    const labelText = opts.showOpOverlays ? `${nl.name} (${formatSiValue(v, 'V', 3)})` : nl.name;
-    ctx.font = '700 10.5px var(--font-mono), monospace';
-    const tw = ctx.measureText(labelText).width;
-    ctx.fillStyle = theme.surface;
-    ctx.strokeStyle = nl.isGlobalPower ? theme.warn : theme.accent;
-    ctx.lineWidth = 1.2;
-    ctx.fillRect(nl.x + 4, nl.y - 16, tw + 10, 15);
-    ctx.strokeRect(nl.x + 4, nl.y - 16, tw + 10, 15);
-    ctx.fillStyle = nl.isGlobalPower ? theme.warn : theme.accent;
-    ctx.textAlign = 'left';
-    ctx.fillText(labelText, nl.x + 9, nl.y - 5);
-    ctx.beginPath();
-    ctx.arc(nl.x, nl.y, 2.5, 0, Math.PI * 2);
-    ctx.fill();
+  // 5 & 6. Smart-Placed Component Labels & Unified Net/Probe Chips
+  const layout = getCachedLabelLayout(ctx, doc, compiled, store, opts.showOpOverlays);
+
+  for (const lbl of layout.compLabels) {
+    ctx.fillStyle = theme.isDark ? 'rgba(9, 14, 23, 0.78)' : 'rgba(248, 250, 252, 0.84)';
+    ctx.fillRect(lbl.box.x1, lbl.box.y1, lbl.box.x2 - lbl.box.x1, lbl.box.y2 - lbl.box.y1);
+    ctx.textAlign = lbl.align;
+    lbl.lines.forEach((ln, idx) => {
+      if (ln.role === 'ref') {
+        ctx.font = '600 10.5px var(--font-mono), monospace';
+        ctx.fillStyle = theme.textSecondary;
+      } else if (ln.role === 'val') {
+        ctx.font = '500 10px var(--font-mono), monospace';
+        ctx.fillStyle = theme.textMuted;
+      } else {
+        ctx.font = '600 9.5px var(--font-mono), monospace';
+        ctx.fillStyle = theme.warn;
+      }
+      ctx.fillText(ln.text, lbl.x, lbl.y + idx * 12);
+    });
   }
 
-  // 6. Oscilloscope Probe Badges
-  for (const probe of doc.probes) {
-    const coord = findProbeCoord(probe.targetA, doc, compiled);
-    if (!coord) continue;
-    const chCol = theme.chColors[probe.channel - 1];
-    ctx.fillStyle = chCol;
+  for (const chip of layout.netChips) {
+    const chCol = chip.probeChannel ? theme.chColors[chip.probeChannel - 1] : null;
+    const strokeCol = chCol ?? (chip.isGlobalPower ? theme.warn : theme.accent);
+
+    if (chip.needsLeader) {
+      const targetX = Math.max(chip.x, Math.min(chip.anchorX, chip.x + chip.w));
+      const targetY = Math.max(chip.y, Math.min(chip.anchorY, chip.y + chip.h));
+      ctx.save();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(chip.anchorX, chip.anchorY);
+      ctx.lineTo(targetX, targetY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.fillStyle = strokeCol;
     ctx.beginPath();
-    ctx.arc(coord.x, coord.y - 12, 7, 0, Math.PI * 2);
+    ctx.arc(chip.anchorX, chip.anchorY, 2.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#04131e';
-    ctx.font = '700 9px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`C${probe.channel}`, coord.x, coord.y - 9);
+
+    ctx.fillStyle = theme.surface;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(chip.x, chip.y, chip.w, chip.h);
+    ctx.strokeRect(chip.x, chip.y, chip.w, chip.h);
+
+    if (chip.probeChannel && chCol) {
+      ctx.fillStyle = chCol;
+      ctx.fillRect(chip.x + 2, chip.y + 2, 16, chip.h - 4);
+      ctx.fillStyle = '#04131e';
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`C${chip.probeChannel}`, chip.x + 10, chip.y + 11.5);
+    }
+
+    ctx.font = '700 10.5px var(--font-mono), monospace';
+    ctx.fillStyle = strokeCol;
+    ctx.textAlign = 'left';
+    ctx.fillText(chip.text, chip.x + (chip.probeChannel ? 22 : 6), chip.y + 11.5);
   }
 
   // 7. ERC Pulse Marker
@@ -388,25 +427,6 @@ function drawDotsAlongSegment(
     const py = ay + uy * d;
     ctx.fillRect(px - 1.8, py - 1.8, 3.6, 3.6);
   }
-}
-
-function findProbeCoord(
-  target: string,
-  doc: CircuitDocument,
-  compiled: CompiledCircuit | undefined
-): Point | null {
-  const nl = doc.netLabels.find((n) => n.name === target);
-  if (nl) return { x: nl.x, y: nl.y };
-  if (compiled) {
-    const targetIdx = compiled.nodeNames.indexOf(target);
-    if (targetIdx > 0) {
-      const seg = compiled.wireSegments.find((s) => s.nodeId === targetIdx);
-      if (seg) return { x: (seg.ax + seg.bx) / 2, y: (seg.ay + seg.by) / 2 };
-    }
-  }
-  const comp = doc.components.find((c) => c.id === target || c.refDes === target);
-  if (comp) return { x: comp.x, y: comp.y };
-  return null;
 }
 
 export type SchematicHit =
