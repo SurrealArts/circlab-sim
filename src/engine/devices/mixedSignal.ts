@@ -419,10 +419,11 @@ export const SparkGapModel: DeviceModel = {
   stampNonlinear(ctx: NonlinearStampContext): boolean {
     const vBreak = Math.max(20, getNum(ctx.comp, 'vBreak', 1000, ctx.params));
     const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 10, ctx.params));
+    const rOff = Math.max(1e4, getNum(ctx.comp, 'rOff', 1e9, ctx.params));
     const v = Math.abs(nodeV(ctx.xPrev, ctx.nodes[0]) - nodeV(ctx.xPrev, ctx.nodes[1]));
     const on = ctx.state.latch === 1 || v >= vBreak;
     if (on && !ctx.isDc) ctx.state.latch = 1;
-    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], on ? 1 / rOn : 1e-9);
+    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], on ? 1 / rOn : 1 / rOff);
     ctx.state.region = on ? 'ARC' : 'OPEN';
     ctx.state.visual.operatingRegion = ctx.state.region;
     return true;
@@ -430,9 +431,10 @@ export const SparkGapModel: DeviceModel = {
   updateHistory(ctx: HistoryUpdateContext) {
     const vBreak = Math.max(20, getNum(ctx.comp, 'vBreak', 1000, ctx.params));
     const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 10, ctx.params));
+    const rOff = Math.max(1e4, getNum(ctx.comp, 'rOff', 1e9, ctx.params));
     const iHold = Math.max(1e-4, getNum(ctx.comp, 'iHold', 10e-3, ctx.params));
     const v = nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1]);
-    const i = v * (ctx.state.latch === 1 ? 1 / rOn : 1e-9);
+    const i = v * (ctx.state.latch === 1 ? 1 / rOn : 1 / rOff);
     if (ctx.state.latch === 1) {
       if (Math.abs(i) < iHold) ctx.state.latch = 0;
     } else if (Math.abs(v) >= vBreak) {
@@ -441,5 +443,116 @@ export const SparkGapModel: DeviceModel = {
     ctx.state.pinCurrents[0] = i;
     ctx.state.pinCurrents[1] = -i;
     ctx.state.powerW = Math.abs(v * i);
+  }
+};
+
+/** Second-Generation Current Conveyor (CCII±) — Pins: [Y (0), X (1), Z (2)]; 1 extra var Ix. */
+export const Cc2Model: DeviceModel = {
+  extraVarCount: () => 1,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear(ctx: StampContext) {
+    const pol = Number(ctx.comp.params.polarity ?? 1) < 0 ? -1 : 1;
+    const [nY, nX, nZ] = ctx.nodes;
+    const row = ctx.extraRows[0];
+    // KCL: I_X comes out via extra var row (so X row gets +1, KVL row enforces Vx - Vy = 0), I_Z = pol * I_X
+    if (nX > 0) {
+      ctx.mna.stamp(nX - 1, row, 1);
+      ctx.mna.stamp(row, nX - 1, 1);
+    }
+    if (nY > 0) ctx.mna.stamp(row, nY - 1, -1);
+    if (nZ > 0) ctx.mna.stamp(nZ - 1, row, -pol);
+    ctx.mna.stampConductance(nY, 0, 1e-9);
+  },
+  stampAC(ctx: AcStampContext) {
+    const pol = Number(ctx.comp.params.polarity ?? 1) < 0 ? -1 : 1;
+    const [nY, nX, nZ] = ctx.nodes;
+    const row = ctx.extraRows[0];
+    if (nX > 0) {
+      ctx.mna.stamp(nX - 1, row, 1, 0);
+      ctx.mna.stamp(row, nX - 1, 1, 0);
+    }
+    if (nY > 0) ctx.mna.stamp(row, nY - 1, -1, 0);
+    if (nZ > 0) ctx.mna.stamp(nZ - 1, row, -pol, 0);
+    ctx.mna.stampAdmittance(nY, 0, 1e-9, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const pol = Number(ctx.comp.params.polarity ?? 1) < 0 ? -1 : 1;
+    const ix = ctx.x[ctx.extraRows[0]];
+    ctx.state.pinCurrents[0] = 0;
+    ctx.state.pinCurrents[1] = ix;
+    ctx.state.pinCurrents[2] = -pol * ix;
+  }
+};
+
+/** Voltage-Controlled SPDT Analog Switch — Pins: [com (0), a/NC (1), b/NO (2), ctl (3)]. */
+export const AnalogSwitch2Model: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => true,
+  isDynamic: () => false,
+  stampNonlinear(ctx: NonlinearStampContext): boolean {
+    const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 50, ctx.params));
+    const vTh = getNum(ctx.comp, 'vThresh', 2.0, ctx.params);
+    const selB = nodeV(ctx.xPrev, ctx.nodes[3]) >= vTh;
+    const gOn = 1 / rOn;
+    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], selB ? 1e-9 : gOn);
+    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[2], selB ? gOn : 1e-9);
+    ctx.mna.stampConductance(ctx.nodes[3], 0, 1e-9);
+    ctx.state.visual.operatingRegion = selB ? 'NO' : 'NC';
+    return true;
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 50, ctx.params));
+    const vTh = getNum(ctx.comp, 'vThresh', 2.0, ctx.params);
+    const selB = nodeV(ctx.x, ctx.nodes[3]) >= vTh;
+    const gOn = 1 / rOn;
+    const ia = (nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1])) * (selB ? 1e-9 : gOn);
+    const ib = (nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[2])) * (selB ? gOn : 1e-9);
+    ctx.state.pinCurrents[0] = ia + ib;
+    ctx.state.pinCurrents[1] = -ia;
+    ctx.state.pinCurrents[2] = -ib;
+  }
+};
+
+/** LM3900 Norton Current-Differencing Amplifier — Pins: [I+ (0), I- (1), OUT (2)]. */
+export const NortonAmpModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => true,
+  isDynamic: () => false,
+  stampNonlinear(ctx: NonlinearStampContext): boolean {
+    const gain = Math.max(100, getNum(ctx.comp, 'gain', 50000, ctx.params));
+    const vPlus = getNum(ctx.comp, 'vPlus', 12, ctx.params);
+    const vMinus = getNum(ctx.comp, 'vMinus', 0, ctx.params);
+    const [nIp, nIm, nOut] = ctx.nodes;
+    const rIn = 100;
+    const gIn = 1 / rIn;
+
+    // Input current-mirror diode clamps at ~0.65V
+    ctx.mna.stampConductance(nIp, 0, gIn);
+    ctx.mna.stampCurrentSource(0, nIp, 0.65 * gIn);
+    ctx.mna.stampConductance(nIm, 0, gIn);
+    ctx.mna.stampCurrentSource(0, nIm, 0.65 * gIn);
+
+    const vp = nodeV(ctx.xPrev, nIp);
+    const vm = nodeV(ctx.xPrev, nIm);
+    const iPlus = Math.max(0, (vp - 0.65) * gIn);
+    const iMinus = Math.max(0, (vm - 0.65) * gIn);
+    const vTarget = Math.min(vPlus, Math.max(vMinus, gain * (iPlus - iMinus) + (vPlus + vMinus) * 0.25));
+
+    const rOut = 50;
+    const gOut = 1 / rOut;
+    ctx.mna.stampConductance(nOut, 0, gOut);
+    ctx.mna.stampCurrentSource(0, nOut, vTarget * gOut);
+    ctx.state.vJunc1 = iPlus - iMinus;
+    ctx.state.vJunc2 = vTarget;
+    return Math.abs(vTarget - ctx.state.vPrev) <= 1e-2 || ((ctx.state.vPrev = vTarget), false);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const rOut = 50;
+    const vOut = nodeV(ctx.x, ctx.nodes[2]);
+    ctx.state.pinCurrents[2] = (ctx.state.vJunc2 - vOut) / rOut;
   }
 };

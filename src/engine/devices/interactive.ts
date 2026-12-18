@@ -511,3 +511,144 @@ export const SpeakerModel: DeviceModel = {
     ctx.state.vPrev = v;
   }
 };
+
+/** 4-Terminal Cross / Polarity-Reversing Switch — Pins: [a1 (0), a2 (1), b1 (2), b2 (3)]. */
+export const CrossSwitchModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear(ctx: StampContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const crossed = Number(ctx.comp.params.crossed ?? 0) === 1;
+    const [a1, a2, b1, b2] = ctx.nodes;
+    ctx.mna.stampConductance(a1, crossed ? b2 : b1, gOn);
+    ctx.mna.stampConductance(a2, crossed ? b1 : b2, gOn);
+    ctx.mna.stampConductance(a1, crossed ? b1 : b2, G_OFF);
+    ctx.mna.stampConductance(a2, crossed ? b2 : b1, G_OFF);
+  },
+  stampAC(ctx: AcStampContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const crossed = Number(ctx.comp.params.crossed ?? 0) === 1;
+    const [a1, a2, b1, b2] = ctx.nodes;
+    ctx.mna.stampAdmittance(a1, crossed ? b2 : b1, gOn, 0);
+    ctx.mna.stampAdmittance(a2, crossed ? b1 : b2, gOn, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const crossed = Number(ctx.comp.params.crossed ?? 0) === 1;
+    const [a1, a2, b1, b2] = ctx.nodes;
+    const i1 = (nodeV(ctx.x, a1) - nodeV(ctx.x, crossed ? b2 : b1)) * gOn;
+    const i2 = (nodeV(ctx.x, a2) - nodeV(ctx.x, crossed ? b1 : b2)) * gOn;
+    ctx.state.pinCurrents[0] = i1;
+    ctx.state.pinCurrents[1] = i2;
+    ctx.state.pinCurrents[crossed ? 3 : 2] = -i1;
+    ctx.state.pinCurrents[crossed ? 2 : 3] = -i2;
+    ctx.state.visual.operatingRegion = crossed ? 'X' : '=';
+  }
+};
+
+/** Make-Before-Break SPDT Selector Switch — Pins: [com (0), a (1), b (2)]. */
+export const MbbSwitchModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear(ctx: StampContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const pos = Number(ctx.comp.params.position ?? 0) === 1;
+    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], pos ? G_OFF : gOn);
+    ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[2], pos ? gOn : G_OFF);
+  },
+  stampAC(ctx: AcStampContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const pos = Number(ctx.comp.params.position ?? 0) === 1;
+    ctx.mna.stampAdmittance(ctx.nodes[0], ctx.nodes[1], pos ? G_OFF : gOn, 0);
+    ctx.mna.stampAdmittance(ctx.nodes[0], ctx.nodes[2], pos ? gOn : G_OFF, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.02, ctx.params));
+    const gOn = 1 / rOn;
+    const pos = Number(ctx.comp.params.position ?? 0) === 1;
+    const ia = (nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1])) * (pos ? G_OFF : gOn);
+    const ib = (nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[2])) * (pos ? gOn : G_OFF);
+    ctx.state.pinCurrents[0] = ia + ib;
+    ctx.state.pinCurrents[1] = -ia;
+    ctx.state.pinCurrents[2] = -ib;
+  }
+};
+
+/** Time-Delay Electromechanical Relay — Pins: [c1 (0), c2 (1), com (2), no (3), nc (4)]. */
+export const TimeDelayRelayModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const rCoil = Math.max(1, resolveVal(ctx.comp, 'rCoil', 200, ctx.params));
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.2, ctx.params));
+    const gOn = 1 / rOn;
+    const active = ctx.state.latch === 1;
+    const [c1, c2, com, no, nc] = ctx.nodes;
+    ctx.mna.stampConductance(c1, c2, 1 / rCoil);
+    ctx.mna.stampConductance(com, no, active ? gOn : G_OFF);
+    ctx.mna.stampConductance(com, nc, active ? G_OFF : gOn);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const rCoil = Math.max(1, resolveVal(ctx.comp, 'rCoil', 200, ctx.params));
+    const rOn = Math.max(1e-3, resolveVal(ctx.comp, 'rOn', 0.2, ctx.params));
+    const vPull = resolveVal(ctx.comp, 'vPullIn', 3.5, ctx.params);
+    const dOn = Math.max(0, resolveVal(ctx.comp, 'delayOn', 0.05, ctx.params));
+    const dOff = Math.max(0, resolveVal(ctx.comp, 'delayOff', 0.02, ctx.params));
+    const vCoil = Math.abs(nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1]));
+    const energized = vCoil >= vPull;
+    if (ctx.dt > 0) {
+      if (energized) {
+        ctx.state.vPrev2 = 0;
+        ctx.state.vPrev += ctx.dt;
+        if (ctx.state.vPrev >= dOn) ctx.state.latch = 1;
+      } else {
+        ctx.state.vPrev = 0;
+        ctx.state.vPrev2 = (ctx.state.vPrev2 ?? 0) + ctx.dt;
+        if (ctx.state.vPrev2 >= dOff) ctx.state.latch = 0;
+      }
+    }
+    const active = ctx.state.latch === 1;
+    const gOn = 1 / rOn;
+    const [, , com, no, nc] = ctx.nodes;
+    const iCoil = (nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1])) / rCoil;
+    const iNo = (nodeV(ctx.x, com) - nodeV(ctx.x, no)) * (active ? gOn : G_OFF);
+    const iNc = (nodeV(ctx.x, com) - nodeV(ctx.x, nc)) * (active ? G_OFF : gOn);
+    ctx.state.pinCurrents[0] = iCoil;
+    ctx.state.pinCurrents[1] = -iCoil;
+    ctx.state.pinCurrents[2] = iNo + iNc;
+    ctx.state.pinCurrents[3] = -iNo;
+    ctx.state.pinCurrents[4] = -iNc;
+    ctx.state.visual.relayClosed = active;
+    ctx.state.visual.operatingRegion = active ? 'ON' : energized ? 'DELAY' : 'IDLE';
+  }
+};
+
+/** 4-Bit Decimal Readout Display — Pins: [D0, D1, D2, D3]. */
+export const DecimalDisplayModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear(ctx: StampContext) {
+    for (let i = 0; i < 4; i++) ctx.mna.stampConductance(ctx.nodes[i], 0, 1e-9);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const vTh = resolveVal(ctx.comp, 'vThresh', 2.0, ctx.params);
+    let val = 0;
+    for (let i = 0; i < 4; i++) {
+      if (nodeV(ctx.x, ctx.nodes[i]) >= vTh) val |= 1 << i;
+    }
+    ctx.state.visual.hexValue = val;
+  }
+};

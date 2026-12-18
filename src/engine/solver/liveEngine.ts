@@ -101,8 +101,10 @@ export class LiveSimEngine {
     if (!comp) return;
     if (comp.type === 'spst') {
       comp.params.closed = Number(comp.params.closed ?? 0) === 1 ? 0 : 1;
-    } else if (comp.type === 'spdt' || comp.type === 'dpdt') {
+    } else if (comp.type === 'spdt' || comp.type === 'dpdt' || comp.type === 'mbbSwitch') {
       comp.params.position = Number(comp.params.position ?? 0) === 1 ? 0 : 1;
+    } else if (comp.type === 'crossSwitch') {
+      comp.params.crossed = Number(comp.params.crossed ?? 0) === 1 ? 0 : 1;
     } else if (comp.type === 'logicInput') {
       comp.params.state = Number(comp.params.state ?? 0) === 1 ? 0 : 1;
     }

@@ -357,6 +357,105 @@ export const TransformerModel: DeviceModel = {
   }
 };
 
+/** 3-Winding Custom Transformer (pins: p1, p2, s1a, s1b, s2a, s2b; 3 extra branch currents). */
+export const CustomTransformerModel: DeviceModel = {
+  extraVarCount: () => 3, // I1, I2, I3
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const [p1, p2, s1a, s1b, s2a, s2b] = ctx.nodes;
+    const [r1, r2, r3] = ctx.extraRows;
+    const pairs: Array<[number, number, number]> = [
+      [p1, p2, r1],
+      [s1a, s1b, r2],
+      [s2a, s2b, r3]
+    ];
+    for (const [a, b, r] of pairs) {
+      if (a > 0) { ctx.mna.stamp(a - 1, r, 1); ctx.mna.stamp(r, a - 1, 1); }
+      if (b > 0) { ctx.mna.stamp(b - 1, r, -1); ctx.mna.stamp(r, b - 1, -1); }
+    }
+  },
+  stampDc(ctx: StampContext) {
+    const [r1, r2, r3] = ctx.extraRows;
+    ctx.mna.stamp(r1, r1, -1e-3);
+    ctx.mna.stamp(r2, r2, -1e-3);
+    ctx.mna.stamp(r3, r3, -1e-3);
+  },
+  stampTransient(ctx: StampContext, method: IntegrationMethod, dt: number) {
+    const l1 = Math.max(1e-9, resolveVal(ctx.comp, 'l1', 0.1, ctx.params));
+    const n1 = Math.max(0.01, resolveVal(ctx.comp, 'ratio1', 1, ctx.params));
+    const n2 = Math.max(0.01, resolveVal(ctx.comp, 'ratio2', 0.5, ctx.params));
+    const l2 = l1 * n1 * n1;
+    const l3 = l1 * n2 * n2;
+    const k = Math.max(-0.9999, Math.min(0.9999, resolveVal(ctx.comp, 'coupling', 0.999, ctx.params)));
+    const L = [
+      [l1, k * Math.sqrt(l1 * l2), k * Math.sqrt(l1 * l3)],
+      [k * Math.sqrt(l1 * l2), l2, k * Math.sqrt(l2 * l3)],
+      [k * Math.sqrt(l1 * l3), k * Math.sqrt(l2 * l3), l3]
+    ];
+    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const rows = ctx.extraRows;
+    const iPrev = [ctx.state.iPrev, ctx.state.iPrev2 ?? 0, ctx.state.iStage ?? 0];
+    const vPrev = [ctx.state.vPrev, ctx.state.vPrev2 ?? 0, ctx.state.vStage ?? 0];
+    for (let i = 0; i < 3; i++) {
+      let liSum = 0;
+      for (let j = 0; j < 3; j++) {
+        ctx.mna.stamp(rows[i], rows[j], -L[i][j] * scale);
+        liSum += L[i][j] * iPrev[j];
+      }
+      ctx.mna.stampRhs(rows[i], -liSum * scale - (method === 'be' ? 0 : vPrev[i]));
+    }
+  },
+  stampAC(ctx: AcStampContext) {
+    const l1 = Math.max(1e-9, resolveVal(ctx.comp, 'l1', 0.1, ctx.params));
+    const n1 = Math.max(0.01, resolveVal(ctx.comp, 'ratio1', 1, ctx.params));
+    const n2 = Math.max(0.01, resolveVal(ctx.comp, 'ratio2', 0.5, ctx.params));
+    const l2 = l1 * n1 * n1;
+    const l3 = l1 * n2 * n2;
+    const k = Math.max(-0.9999, Math.min(0.9999, resolveVal(ctx.comp, 'coupling', 0.999, ctx.params)));
+    const L = [
+      [l1, k * Math.sqrt(l1 * l2), k * Math.sqrt(l1 * l3)],
+      [k * Math.sqrt(l1 * l2), l2, k * Math.sqrt(l2 * l3)],
+      [k * Math.sqrt(l1 * l3), k * Math.sqrt(l2 * l3), l3]
+    ];
+    const [p1, p2, s1a, s1b, s2a, s2b] = ctx.nodes;
+    const [r1, r2, r3] = ctx.extraRows;
+    const pairs: Array<[number, number, number]> = [
+      [p1, p2, r1],
+      [s1a, s1b, r2],
+      [s2a, s2b, r3]
+    ];
+    for (const [a, b, r] of pairs) {
+      if (a > 0) { ctx.mna.stamp(a - 1, r, 1, 0); ctx.mna.stamp(r, a - 1, 1, 0); }
+      if (b > 0) { ctx.mna.stamp(b - 1, r, -1, 0); ctx.mna.stamp(r, b - 1, -1, 0); }
+    }
+    const rows = [r1, r2, r3];
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        ctx.mna.stamp(rows[i], rows[j], i === j ? -1e-4 : 0, -ctx.omega * L[i][j]);
+      }
+    }
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const i1 = ctx.x[ctx.extraRows[0]];
+    const i2 = ctx.x[ctx.extraRows[1]];
+    const i3 = ctx.x[ctx.extraRows[2]];
+    ctx.state.iPrev = i1;
+    ctx.state.iPrev2 = i2;
+    ctx.state.iStage = i3;
+    ctx.state.vPrev = nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1]);
+    ctx.state.vPrev2 = nodeV(ctx.x, ctx.nodes[2]) - nodeV(ctx.x, ctx.nodes[3]);
+    ctx.state.vStage = nodeV(ctx.x, ctx.nodes[4]) - nodeV(ctx.x, ctx.nodes[5]);
+    ctx.state.pinCurrents[0] = i1;
+    ctx.state.pinCurrents[1] = -i1;
+    ctx.state.pinCurrents[2] = i2;
+    ctx.state.pinCurrents[3] = -i2;
+    ctx.state.pinCurrents[4] = i3;
+    ctx.state.pinCurrents[5] = -i3;
+  }
+};
+
 /** Center-Tapped Transformer (pins: p1, p2, s1, ct, s2; 3 extra branch current variables). */
 export const TappedTransformerModel: DeviceModel = {
   extraVarCount: () => 3, // I1, I2a, I2b

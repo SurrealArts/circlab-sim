@@ -327,3 +327,189 @@ export const CustomLogicModel: DeviceModel = {
   },
   updateHistory: () => {}
 };
+
+/** Precision Delay Buffer — Pins: [IN (0), OUT (1)]. */
+export const DelayBufferModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['OUT']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const vTh = pNum(ctx.comp, 'vThresh', 2.5, {});
+    const delay = Math.max(1e-9, pNum(ctx.comp, 'delay', 50e-6, {}));
+    const inBit = nodeV(ctx.x, ctx.nodes[map.IN] ?? 0) >= vTh ? 1 : 0;
+    const len = 1024;
+    if (!ctx.state.tlineBuf1 || ctx.state.tlineBuf1.length !== len) {
+      ctx.state.tlineBuf1 = new Float64Array(len);
+      ctx.state.tlinePtr = 0;
+    }
+    const ptr = ctx.state.tlinePtr ?? 0;
+    ctx.state.tlineBuf1[ptr] = inBit;
+    const dtEst = Math.max(1e-9, ctx.time > 0 && ctx.state.vPrev > 0 ? ctx.time - ctx.state.vPrev : delay * 0.1);
+    ctx.state.vPrev = ctx.time;
+    const stepsDelay = Math.max(1, Math.min(len - 1, Math.round(delay / dtEst)));
+    const readIdx = (ptr - stepsDelay + len) % len;
+    ctx.state.tlinePtr = (ptr + 1) % len;
+    desired[map.OUT] = ctx.state.tlineBuf1[readIdx] >= 0.5 ? 1 : 0;
+    return commitDigitalOutputs(ctx, desired, 5e-9);
+  },
+  updateHistory: () => {}
+};
+
+/** Clocked Cyclic Sequence Generator — Pins: [CLK (0), OUT (1)]. */
+export const SeqGenModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['OUT']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const pat = String(ctx.comp.params.pattern ?? '10110010').replace(/[^01]/g, '') || '10';
+    const clk = readLogicBit(ctx.x, ctx.nodes[map.CLK] ?? 0, rails, fam);
+    if (clk === 1 && ctx.state.prevClk === 0) {
+      ctx.state.counter = (ctx.state.counter + 1) % pat.length;
+    }
+    ctx.state.prevClk = clk;
+    const idx = ctx.state.counter % pat.length;
+    desired[map.OUT] = pat[idx] === '1' ? 1 : 0;
+    ctx.state.visual.operatingRegion = `[${idx}]=${pat[idx]}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 12e-9, {}));
+  },
+  updateHistory: () => {}
+};
+
+/** 4:1 Digital Multiplexer — Pins: [D0..D3, S0, S1, Y]. */
+export const Mux4Model: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['Y']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const s0 = readLogicBit(ctx.x, ctx.nodes[map.S0] ?? 0, rails, fam);
+    const s1 = readLogicBit(ctx.x, ctx.nodes[map.S1] ?? 0, rails, fam);
+    const sel = s0 + (s1 << 1);
+    desired[map.Y] = readLogicBit(ctx.x, ctx.nodes[map[`D${sel}`]] ?? 0, rails, fam);
+    ctx.state.visual.operatingRegion = `D${sel}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 12e-9, {}));
+  },
+  updateHistory: () => {}
+};
+
+/** 1:4 Digital Demultiplexer — Pins: [IN, S0, S1, Y0..Y3]. */
+export const Demux4Model: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['Y0', 'Y1', 'Y2', 'Y3']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const din = readLogicBit(ctx.x, ctx.nodes[map.IN] ?? 0, rails, fam);
+    const s0 = readLogicBit(ctx.x, ctx.nodes[map.S0] ?? 0, rails, fam);
+    const s1 = readLogicBit(ctx.x, ctx.nodes[map.S1] ?? 0, rails, fam);
+    const sel = s0 + (s1 << 1);
+    for (let i = 0; i < 4; i++) desired[map[`Y${i}`]] = i === sel ? din : 0;
+    ctx.state.visual.operatingRegion = `Y${sel}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 12e-9, {}));
+  },
+  updateHistory: () => {}
+};
+
+/** 8-Bit SIPO Shift Register — Pins: [SI, CLK, Q0..Q7]. */
+export const SipoShiftModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['Q0', 'Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const clk = readLogicBit(ctx.x, ctx.nodes[map.CLK] ?? 0, rails, fam);
+    const si = readLogicBit(ctx.x, ctx.nodes[map.SI] ?? 0, rails, fam);
+    if (clk === 1 && ctx.state.prevClk === 0) {
+      ctx.state.latch = ((ctx.state.latch << 1) | si) & 0xff;
+    }
+    ctx.state.prevClk = clk;
+    for (let i = 0; i < 8; i++) desired[map[`Q${i}`]] = (ctx.state.latch >> i) & 1;
+    ctx.state.visual.operatingRegion = `0x${ctx.state.latch.toString(16).toUpperCase().padStart(2, '0')}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 15e-9, {}));
+  },
+  updateHistory: () => {}
+};
+
+/** 4-Bit Up/Down Modulo Binary Counter — Pins: [CLK, RST, UP, Q0..Q3]. */
+export const BinCounterModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['Q0', 'Q1', 'Q2', 'Q3']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    const mod = Math.max(2, Math.min(16, Math.round(pNum(ctx.comp, 'modulus', 16, {}))));
+    const rst = readLogicBit(ctx.x, ctx.nodes[map.RST] ?? 0, rails, fam);
+    const clk = readLogicBit(ctx.x, ctx.nodes[map.CLK] ?? 0, rails, fam);
+    const up = ctx.nodes[map.UP] > 0 ? readLogicBit(ctx.x, ctx.nodes[map.UP], rails, fam) : 1;
+    if (rst === 1) {
+      ctx.state.counter = 0;
+    } else if (clk === 1 && ctx.state.prevClk === 0) {
+      ctx.state.counter = up === 1 ? (ctx.state.counter + 1) % mod : (ctx.state.counter - 1 + mod) % mod;
+    }
+    ctx.state.prevClk = clk;
+    for (let i = 0; i < 4; i++) desired[map[`Q${i}`]] = (ctx.state.counter >> i) & 1;
+    ctx.state.visual.operatingRegion = `CNT=${ctx.state.counter}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 15e-9, {}));
+  },
+  updateHistory: () => {}
+};
+
+const HEX_7SEG_LUT = [
+  0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07,
+  0x7f, 0x6f, 0x77, 0x7c, 0x39, 0x5e, 0x79, 0x71
+];
+
+/** 4-Bit BCD/Hex Active-HIGH 7-Segment Decoder — Pins: [D0..D3, a..g]. */
+export const SevenSegDecoderModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => false,
+  stampLinear: (ctx: StampContext) => stampDigitalOutputs(ctx, ['a', 'b', 'c', 'd', 'e', 'f', 'g']),
+  stepDigital(ctx: DigitalStepContext): boolean {
+    const { pins, map } = getPinsCached(ctx.comp);
+    const fam = getFamily(ctx.comp);
+    const rails = readRails(ctx.comp, ctx.nodes, ctx.x);
+    const desired = new Int8Array(pins.length).fill(-2);
+    let val = 0;
+    for (let i = 0; i < 4; i++) {
+      if (readLogicBit(ctx.x, ctx.nodes[map[`D${i}`]] ?? 0, rails, fam) === 1) val |= 1 << i;
+    }
+    const mask = HEX_7SEG_LUT[val & 0x0f];
+    const segNames = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    for (let s = 0; s < 7; s++) desired[map[segNames[s]]] = (mask >> s) & 1;
+    ctx.state.visual.operatingRegion = `0x${val.toString(16).toUpperCase()}`;
+    return commitDigitalOutputs(ctx, desired, pNum(ctx.comp, 'tpd', 15e-9, {}));
+  },
+  updateHistory: () => {}
+};

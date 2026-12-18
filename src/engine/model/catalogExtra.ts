@@ -15,7 +15,11 @@ export type ExtraCatalogType =
   | 'tappedTransformer' | 'amSource' | 'fmSource' | 'dcMotor'
   | 'voltmeter' | 'ammeter' | 'ohmmeter' | 'wattmeter' | 'textNote'
   | 'tff' | 'srLatch' | 'halfAdder' | 'fullAdder' | 'counter4017'
-  | 'pisoShift' | 'ledMatrix' | 'sram16x4' | 'rom16x4' | 'customLogic';
+  | 'pisoShift' | 'ledMatrix' | 'sram16x4' | 'rom16x4' | 'customLogic'
+  | 'sipoShift' | 'seqGen' | 'mux4' | 'demux4' | 'binCounter' | 'sevenSegDecoder' | 'decimalDisplay'
+  | 'customTransformer' | 'timeDelayRelay' | 'crossSwitch' | 'mbbSwitch' | 'threePhaseMotor'
+  | 'sweepSource' | 'noiseSource' | 'antenna' | 'stopTrigger' | 'testPoint'
+  | 'ujt' | 'cc2' | 'analogSwitch2' | 'nortonAmp' | 'delayBuffer';
 
 export const EXTRA_CATALOG: Record<ExtraCatalogType, ComponentCatalogEntry> = {
   // === PACK 1: POWER & SPECIALTY SEMICONDUCTORS ===
@@ -391,10 +395,12 @@ export const EXTRA_CATALOG: Record<ExtraCatalogType, ComponentCatalogEntry> = {
     category: 'passives',
     refPrefix: 'SG',
     description: 'High-voltage gas discharge tube with holding arc hysteresis',
-    defaultParams: { vBreak: 1000, rOn: 10, iHold: 10e-3 },
+    defaultParams: { vBreak: 1000, rOn: 10, rOff: 1e9, iHold: 10e-3 },
     paramSchema: [
       { key: 'vBreak', label: 'Breakdown V', unit: 'V', kind: 'si' },
-      { key: 'rOn', label: 'Arc R', unit: 'Ω', kind: 'si' }
+      { key: 'rOn', label: 'Arc R', unit: 'Ω', kind: 'si' },
+      { key: 'rOff', label: 'Off R', unit: 'Ω', kind: 'si' },
+      { key: 'iHold', label: 'Hold I', unit: 'A', kind: 'si' }
     ],
     pins: twoPin('a', 'b')
   },
@@ -742,6 +748,431 @@ export const EXTRA_CATALOG: Record<ExtraCatalogType, ComponentCatalogEntry> = {
       { id: 'c', name: 'C', dx: -32, dy: 16, direction: 'input', side: 'left' },
       { id: 'y0', name: 'Y0', dx: 32, dy: -16, direction: 'output', side: 'right' },
       { id: 'y1', name: 'Y1', dx: 32, dy: 16, direction: 'output', side: 'right' }
+    ]
+  },
+
+  // === PACK 5: v1.0.1 FALSTAD PARITY COMPLETION PACK ===
+  customTransformer: {
+    type: 'customTransformer',
+    name: '3-Winding Custom Transformer',
+    shortName: '3W-XFMR',
+    category: 'passives',
+    refPrefix: 'T',
+    description: 'Primary winding coupled to two independent secondary windings',
+    defaultParams: { l1: 0.1, ratio1: 1, ratio2: 0.5, coupling: 0.999 },
+    paramSchema: [
+      { key: 'l1', label: 'Primary L1', unit: 'H', kind: 'si' },
+      { key: 'ratio1', label: 'Turns Ratio N1', kind: 'number' },
+      { key: 'ratio2', label: 'Turns Ratio N2', kind: 'number' },
+      { key: 'coupling', label: 'Coupling k', kind: 'number' }
+    ],
+    pins: [
+      { id: 'p1', name: 'P1', dx: -32, dy: -32, direction: 'passive', side: 'left' },
+      { id: 'p2', name: 'P2', dx: -32, dy: 32, direction: 'passive', side: 'left' },
+      { id: 's1a', name: 'S1+', dx: 32, dy: -32, direction: 'passive', side: 'right' },
+      { id: 's1b', name: 'S1-', dx: 32, dy: -16, direction: 'passive', side: 'right' },
+      { id: 's2a', name: 'S2+', dx: 32, dy: 16, direction: 'passive', side: 'right' },
+      { id: 's2b', name: 'S2-', dx: 32, dy: 32, direction: 'passive', side: 'right' }
+    ]
+  },
+  timeDelayRelay: {
+    type: 'timeDelayRelay',
+    name: 'Time-Delay Relay',
+    shortName: 'TD-RLY',
+    category: 'interactive',
+    refPrefix: 'K',
+    description: 'Electromechanical relay with configurable pull-in and drop-out timers',
+    defaultParams: { vPullIn: 3.5, rCoil: 200, delayOn: 0.05, delayOff: 0.02, rOn: 0.2 },
+    paramSchema: [
+      { key: 'vPullIn', label: 'Pull-in V', unit: 'V', kind: 'si' },
+      { key: 'rCoil', label: 'Coil R', unit: 'Ω', kind: 'si' },
+      { key: 'delayOn', label: 'On Delay', unit: 's', kind: 'si' },
+      { key: 'delayOff', label: 'Off Delay', unit: 's', kind: 'si' },
+      { key: 'rOn', label: 'Contact R', unit: 'Ω', kind: 'si' }
+    ],
+    pins: [
+      { id: 'c1', name: 'C+', dx: -32, dy: -16, direction: 'passive', side: 'left' },
+      { id: 'c2', name: 'C-', dx: -32, dy: 16, direction: 'passive', side: 'left' },
+      { id: 'com', name: 'COM', dx: 32, dy: 0, direction: 'passive', side: 'right' },
+      { id: 'no', name: 'NO', dx: 32, dy: -32, direction: 'passive', side: 'right' },
+      { id: 'nc', name: 'NC', dx: 32, dy: 32, direction: 'passive', side: 'right' }
+    ]
+  },
+  crossSwitch: {
+    type: 'crossSwitch',
+    name: 'Polarity Reversing / Cross Switch',
+    shortName: 'X-SW',
+    category: 'interactive',
+    refPrefix: 'SW',
+    description: 'Interactive 4-terminal reversing switch (straight or cross-connected)',
+    defaultParams: { crossed: 0, rOn: 0.02 },
+    interactiveControl: 'toggle',
+    paramSchema: [
+      { key: 'crossed', label: 'Crossed (0/1)', kind: 'boolean' },
+      { key: 'rOn', label: 'Contact R', unit: 'Ω', kind: 'si' }
+    ],
+    pins: [
+      { id: 'a1', name: 'A1', dx: -32, dy: -16, direction: 'passive', side: 'left' },
+      { id: 'a2', name: 'A2', dx: -32, dy: 16, direction: 'passive', side: 'left' },
+      { id: 'b1', name: 'B1', dx: 32, dy: -16, direction: 'passive', side: 'right' },
+      { id: 'b2', name: 'B2', dx: 32, dy: 16, direction: 'passive', side: 'right' }
+    ]
+  },
+  mbbSwitch: {
+    type: 'mbbSwitch',
+    name: 'Make-Before-Break Switch',
+    shortName: 'MBB',
+    category: 'interactive',
+    refPrefix: 'SW',
+    description: 'Interactive make-before-break SPDT selector switch',
+    defaultParams: { position: 0, rOn: 0.02 },
+    interactiveControl: 'toggle',
+    paramSchema: [
+      { key: 'position', label: 'Throw (0=A, 1=B)', kind: 'number' },
+      { key: 'rOn', label: 'Contact R', unit: 'Ω', kind: 'si' }
+    ],
+    pins: [
+      { id: 'com', name: 'COM', dx: -32, dy: 0, direction: 'passive', side: 'left' },
+      { id: 'a', name: 'A', dx: 32, dy: -16, direction: 'passive', side: 'right' },
+      { id: 'b', name: 'B', dx: 32, dy: 16, direction: 'passive', side: 'right' }
+    ]
+  },
+  threePhaseMotor: {
+    type: 'threePhaseMotor',
+    name: '3-Phase AC Induction Motor',
+    shortName: '3φ-MOT',
+    category: 'interactive',
+    refPrefix: 'M',
+    description: 'Y-connected 3-phase motor with live rotor speed visualization',
+    defaultParams: { rStator: 4, lStator: 0.02, poles: 2 },
+    paramSchema: [
+      { key: 'rStator', label: 'Stator R', unit: 'Ω', kind: 'si' },
+      { key: 'lStator', label: 'Stator L', unit: 'H', kind: 'si' },
+      { key: 'poles', label: 'Pole Pairs', kind: 'number' }
+    ],
+    pins: [
+      { id: 'u', name: 'U', dx: -32, dy: -16, direction: 'passive', side: 'left' },
+      { id: 'v', name: 'V', dx: -32, dy: 0, direction: 'passive', side: 'left' },
+      { id: 'w', name: 'W', dx: -32, dy: 16, direction: 'passive', side: 'left' }
+    ]
+  },
+  sweepSource: {
+    type: 'sweepSource',
+    name: 'Frequency Sweep Generator',
+    shortName: 'SWEEP',
+    category: 'sources',
+    refPrefix: 'V',
+    description: 'Repeating linear or logarithmic chirp generator from fStart to fStop',
+    defaultParams: { amplitude: 5, fStart: 100, fStop: 10000, sweepTime: 0.02, logSweep: 1, acMag: 1 },
+    paramSchema: [
+      { key: 'amplitude', label: 'Peak V', unit: 'V', kind: 'si' },
+      { key: 'fStart', label: 'Start Freq', unit: 'Hz', kind: 'si' },
+      { key: 'fStop', label: 'Stop Freq', unit: 'Hz', kind: 'si' },
+      { key: 'sweepTime', label: 'Sweep Time', unit: 's', kind: 'si' },
+      { key: 'logSweep', label: 'Log Sweep (0/1)', kind: 'boolean' }
+    ],
+    pins: [
+      { id: 'p', name: '+', dx: 0, dy: -32, direction: 'power', side: 'top' },
+      { id: 'n', name: '-', dx: 0, dy: 32, direction: 'power', side: 'bottom' }
+    ]
+  },
+  noiseSource: {
+    type: 'noiseSource',
+    name: 'White Noise Source',
+    shortName: 'NOISE',
+    category: 'sources',
+    refPrefix: 'VN',
+    description: 'Deterministic broadband white-noise voltage generator',
+    defaultParams: { amplitude: 1, dcOffset: 0 },
+    paramSchema: [
+      { key: 'amplitude', label: 'Peak Noise', unit: 'V', kind: 'si' },
+      { key: 'dcOffset', label: 'DC Offset', unit: 'V', kind: 'si' }
+    ],
+    pins: [
+      { id: 'p', name: '+', dx: 0, dy: -32, direction: 'power', side: 'top' },
+      { id: 'n', name: '-', dx: 0, dy: 32, direction: 'power', side: 'bottom' }
+    ]
+  },
+  antenna: {
+    type: 'antenna',
+    name: 'RF Receiving Antenna',
+    shortName: 'ANT',
+    category: 'sources',
+    refPrefix: 'ANT',
+    description: 'Ground-referenced AM RF signal pickup source',
+    defaultParams: { amplitude: 2, carrierFreq: 10000, modFreq: 400, modDepth: 0.7 },
+    paramSchema: [
+      { key: 'amplitude', label: 'Signal V', unit: 'V', kind: 'si' },
+      { key: 'carrierFreq', label: 'Carrier f', unit: 'Hz', kind: 'si' },
+      { key: 'modFreq', label: 'Mod Freq', unit: 'Hz', kind: 'si' },
+      { key: 'modDepth', label: 'Mod Depth', kind: 'number' }
+    ],
+    pins: [{ id: 'out', name: 'OUT', dx: 0, dy: 16, direction: 'output', side: 'bottom' }]
+  },
+  stopTrigger: {
+    type: 'stopTrigger',
+    name: 'Threshold Stop Trigger',
+    shortName: 'TRIG',
+    category: 'meters',
+    refPrefix: 'TRIG',
+    description: 'High-Z voltage threshold comparator monitor with TRIPPED status readout',
+    defaultParams: { threshold: 2.5, edge: 'rising' },
+    paramSchema: [
+      { key: 'threshold', label: 'Threshold', unit: 'V', kind: 'si' },
+      {
+        key: 'edge',
+        label: 'Edge',
+        kind: 'select',
+        options: [
+          { value: 'rising', label: 'Rising (>=)' },
+          { value: 'falling', label: 'Falling (<=)' }
+        ]
+      }
+    ],
+    pins: [{ id: 'in', name: 'IN', dx: -16, dy: 0, direction: 'input', side: 'left' }]
+  },
+  testPoint: {
+    type: 'testPoint',
+    name: 'Live Voltage Test Point',
+    shortName: 'TP',
+    category: 'meters',
+    refPrefix: 'TP',
+    description: 'Single-pin non-invasive node voltage readout badge',
+    defaultParams: { label: 'TP' },
+    paramSchema: [{ key: 'label', label: 'Label', kind: 'text' }],
+    pins: [{ id: 'p', name: 'TP', dx: 0, dy: 16, direction: 'input', side: 'bottom' }]
+  },
+  ujt: {
+    type: 'ujt',
+    name: 'Unijunction Transistor (UJT)',
+    shortName: 'UJT',
+    category: 'semiconductors',
+    refPrefix: 'Q',
+    description: '2N2646 UJT negative-resistance relaxation oscillator device',
+    defaultParams: { eta: 0.65, rBB: 6000, vValley: 1.5, rOn: 20 },
+    paramSchema: [
+      { key: 'eta', label: 'Intrinsic Ratio η', kind: 'number' },
+      { key: 'rBB', label: 'Interbase RBB', unit: 'Ω', kind: 'si' },
+      { key: 'vValley', label: 'Valley Vv', unit: 'V', kind: 'si' },
+      { key: 'rOn', label: 'On R', unit: 'Ω', kind: 'si' }
+    ],
+    pins: [
+      { id: 'e', name: 'E', dx: -32, dy: 0, direction: 'passive', side: 'left' },
+      { id: 'b2', name: 'B2', dx: 16, dy: -32, direction: 'passive', side: 'top' },
+      { id: 'b1', name: 'B1', dx: 16, dy: 32, direction: 'passive', side: 'bottom' }
+    ]
+  },
+  cc2: {
+    type: 'cc2',
+    name: 'Current Conveyor (CCII±)',
+    shortName: 'CCII',
+    category: 'analogIcs',
+    refPrefix: 'U',
+    description: 'Second-generation current conveyor (Vx = Vy, Iy = 0, Iz = ±Ix)',
+    defaultParams: { polarity: 1 },
+    paramSchema: [
+      {
+        key: 'polarity',
+        label: 'Polarity',
+        kind: 'select',
+        options: [
+          { value: 1, label: 'CCII+ (+Ix)' },
+          { value: -1, label: 'CCII- (-Ix)' }
+        ]
+      }
+    ],
+    pins: [
+      { id: 'y', name: 'Y', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 'x', name: 'X', dx: -32, dy: 16, direction: 'bidirectional', side: 'left' },
+      { id: 'z', name: 'Z', dx: 32, dy: 0, direction: 'output', side: 'right' }
+    ]
+  },
+  analogSwitch2: {
+    type: 'analogSwitch2',
+    name: 'SPDT Analog Switch',
+    shortName: 'ASW2',
+    category: 'analogIcs',
+    refPrefix: 'U',
+    description: 'Voltage-controlled SPDT CMOS analog switch',
+    defaultParams: { rOn: 50, vThresh: 2.0 },
+    paramSchema: [
+      { key: 'rOn', label: 'Ron', unit: 'Ω', kind: 'si' },
+      { key: 'vThresh', label: 'Ctrl Vth', unit: 'V', kind: 'si' }
+    ],
+    pins: [
+      { id: 'com', name: 'COM', dx: -32, dy: 0, direction: 'bidirectional', side: 'left' },
+      { id: 'a', name: 'NC', dx: 32, dy: -16, direction: 'bidirectional', side: 'right' },
+      { id: 'b', name: 'NO', dx: 32, dy: 16, direction: 'bidirectional', side: 'right' },
+      { id: 'ctl', name: 'CTL', dx: 0, dy: 32, direction: 'input', side: 'bottom' }
+    ]
+  },
+  nortonAmp: {
+    type: 'nortonAmp',
+    name: 'Norton Current-Diff Amp (LM3900)',
+    shortName: 'NORTON',
+    category: 'analogIcs',
+    refPrefix: 'U',
+    description: 'Current-differencing Norton amplifier Vout = clamp(gain * (I+ - I-))',
+    defaultParams: { gain: 50000, vPlus: 12, vMinus: 0 },
+    paramSchema: [
+      { key: 'gain', label: 'Transresistance', unit: 'Ω', kind: 'si' },
+      { key: 'vPlus', label: '+Rail V', unit: 'V', kind: 'si' },
+      { key: 'vMinus', label: '-Rail V', unit: 'V', kind: 'si' }
+    ],
+    pins: [
+      { id: 'ip', name: 'I+', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 'im', name: 'I-', dx: -32, dy: 16, direction: 'input', side: 'left' },
+      { id: 'out', name: 'OUT', dx: 32, dy: 0, direction: 'output', side: 'right' }
+    ]
+  },
+  delayBuffer: {
+    type: 'delayBuffer',
+    name: 'Precision Delay Buffer',
+    shortName: 'DELAY',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: 'Propagation delay buffer delaying logic edges by Δt seconds',
+    defaultParams: { delay: 50e-6, vThresh: 2.5, vHigh: 5 },
+    paramSchema: [
+      { key: 'delay', label: 'Delay Δt', unit: 's', kind: 'si' },
+      { key: 'vThresh', label: 'Threshold', unit: 'V', kind: 'si' },
+      { key: 'vHigh', label: 'High V', unit: 'V', kind: 'si' }
+    ],
+    pins: [
+      { id: 'a', name: 'IN', dx: -32, dy: 0, direction: 'input', side: 'left' },
+      { id: 'y', name: 'OUT', dx: 32, dy: 0, direction: 'output', side: 'right' }
+    ]
+  },
+  seqGen: {
+    type: 'seqGen',
+    name: 'Sequence Generator',
+    shortName: 'SEQGEN',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: 'Clocked cyclic binary bit-pattern generator',
+    defaultParams: { pattern: '10110010', family: '74HC', tpd: 12e-9 },
+    paramSchema: [{ key: 'pattern', label: 'Bit Pattern', kind: 'text' }],
+    pins: [
+      { id: 'clk', name: 'CLK', dx: -32, dy: 0, direction: 'input', side: 'left' },
+      { id: 'out', name: 'OUT', dx: 32, dy: 0, direction: 'output', side: 'right' }
+    ]
+  },
+  mux4: {
+    type: 'mux4',
+    name: '4:1 Digital Multiplexer',
+    shortName: 'MUX4',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: '4-to-1 digital data selector (Y = D[S1:S0])',
+    defaultParams: { family: '74HC', tpd: 12e-9 },
+    paramSchema: [],
+    pins: [
+      { id: 'd0', name: 'D0', dx: -32, dy: -32, direction: 'input', side: 'left' },
+      { id: 'd1', name: 'D1', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 'd2', name: 'D2', dx: -32, dy: 0, direction: 'input', side: 'left' },
+      { id: 'd3', name: 'D3', dx: -32, dy: 16, direction: 'input', side: 'left' },
+      { id: 's0', name: 'S0', dx: -16, dy: 48, direction: 'input', side: 'bottom' },
+      { id: 's1', name: 'S1', dx: 16, dy: 48, direction: 'input', side: 'bottom' },
+      { id: 'y', name: 'Y', dx: 32, dy: -16, direction: 'output', side: 'right' }
+    ]
+  },
+  demux4: {
+    type: 'demux4',
+    name: '1:4 Digital Demultiplexer',
+    shortName: 'DMUX4',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: '1-to-4 demultiplexer routing IN to Y[S1:S0]',
+    defaultParams: { family: '74HC', tpd: 12e-9 },
+    paramSchema: [],
+    pins: [
+      { id: 'in', name: 'IN', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 's0', name: 'S0', dx: -16, dy: 48, direction: 'input', side: 'bottom' },
+      { id: 's1', name: 'S1', dx: 16, dy: 48, direction: 'input', side: 'bottom' },
+      { id: 'y0', name: 'Y0', dx: 32, dy: -32, direction: 'output', side: 'right' },
+      { id: 'y1', name: 'Y1', dx: 32, dy: -16, direction: 'output', side: 'right' },
+      { id: 'y2', name: 'Y2', dx: 32, dy: 0, direction: 'output', side: 'right' },
+      { id: 'y3', name: 'Y3', dx: 32, dy: 16, direction: 'output', side: 'right' }
+    ]
+  },
+  sipoShift: {
+    type: 'sipoShift',
+    name: '8-Bit SIPO Shift Register',
+    shortName: 'SIPO',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: '8-stage serial-in parallel-out shift register on rising CLK',
+    defaultParams: { family: '74HC', tpd: 15e-9 },
+    paramSchema: [],
+    pins: [
+      { id: 'si', name: 'SI', dx: -48, dy: -16, direction: 'input', side: 'left' },
+      { id: 'clk', name: 'CLK', dx: -48, dy: 16, direction: 'input', side: 'left' },
+      { id: 'q0', name: 'Q0', dx: 48, dy: -64, direction: 'output', side: 'right' },
+      { id: 'q1', name: 'Q1', dx: 48, dy: -48, direction: 'output', side: 'right' },
+      { id: 'q2', name: 'Q2', dx: 48, dy: -32, direction: 'output', side: 'right' },
+      { id: 'q3', name: 'Q3', dx: 48, dy: -16, direction: 'output', side: 'right' },
+      { id: 'q4', name: 'Q4', dx: 48, dy: 0, direction: 'output', side: 'right' },
+      { id: 'q5', name: 'Q5', dx: 48, dy: 16, direction: 'output', side: 'right' },
+      { id: 'q6', name: 'Q6', dx: 48, dy: 32, direction: 'output', side: 'right' },
+      { id: 'q7', name: 'Q7', dx: 48, dy: 48, direction: 'output', side: 'right' }
+    ]
+  },
+  binCounter: {
+    type: 'binCounter',
+    name: '4-Bit Up/Down Counter',
+    shortName: 'CTR4',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: '4-bit synchronous binary counter with reset and UP/DN control',
+    defaultParams: { family: '74HC', modulus: 16, tpd: 15e-9 },
+    paramSchema: [{ key: 'modulus', label: 'Modulus (2-16)', kind: 'number' }],
+    pins: [
+      { id: 'clk', name: 'CLK', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 'rst', name: 'RST', dx: -32, dy: 0, direction: 'input', side: 'left' },
+      { id: 'up', name: 'UP', dx: -32, dy: 16, direction: 'input', side: 'left' },
+      { id: 'q0', name: 'Q0', dx: 32, dy: -32, direction: 'output', side: 'right' },
+      { id: 'q1', name: 'Q1', dx: 32, dy: -16, direction: 'output', side: 'right' },
+      { id: 'q2', name: 'Q2', dx: 32, dy: 0, direction: 'output', side: 'right' },
+      { id: 'q3', name: 'Q3', dx: 32, dy: 16, direction: 'output', side: 'right' }
+    ]
+  },
+  sevenSegDecoder: {
+    type: 'sevenSegDecoder',
+    name: 'BCD/Hex 7-Seg Decoder',
+    shortName: 'DEC7S',
+    category: 'digital74xx',
+    refPrefix: 'U',
+    description: '4-bit binary to active-HIGH 7-segment display decoder (a..g)',
+    defaultParams: { family: '74HC', tpd: 15e-9 },
+    paramSchema: [],
+    pins: [
+      { id: 'd0', name: 'D0', dx: -48, dy: -32, direction: 'input', side: 'left' },
+      { id: 'd1', name: 'D1', dx: -48, dy: -16, direction: 'input', side: 'left' },
+      { id: 'd2', name: 'D2', dx: -48, dy: 0, direction: 'input', side: 'left' },
+      { id: 'd3', name: 'D3', dx: -48, dy: 16, direction: 'input', side: 'left' },
+      { id: 'a', name: 'a', dx: 48, dy: -48, direction: 'output', side: 'right' },
+      { id: 'b', name: 'b', dx: 48, dy: -32, direction: 'output', side: 'right' },
+      { id: 'c', name: 'c', dx: 48, dy: -16, direction: 'output', side: 'right' },
+      { id: 'd', name: 'd', dx: 48, dy: 0, direction: 'output', side: 'right' },
+      { id: 'e', name: 'e', dx: 48, dy: 16, direction: 'output', side: 'right' },
+      { id: 'f', name: 'f', dx: 48, dy: 32, direction: 'output', side: 'right' },
+      { id: 'g', name: 'g', dx: 48, dy: 48, direction: 'output', side: 'right' }
+    ]
+  },
+  decimalDisplay: {
+    type: 'decimalDisplay',
+    name: 'Decimal 4-Bit Readout',
+    shortName: 'DEC',
+    category: 'interactive',
+    refPrefix: 'DISP',
+    description: 'Live 0–15 decimal digital indicator for 4-bit buses',
+    defaultParams: { vThresh: 2.0 },
+    paramSchema: [{ key: 'vThresh', label: 'Logic Threshold', unit: 'V', kind: 'si' }],
+    pins: [
+      { id: 'd0', name: 'D0', dx: -32, dy: -32, direction: 'input', side: 'left' },
+      { id: 'd1', name: 'D1', dx: -32, dy: -16, direction: 'input', side: 'left' },
+      { id: 'd2', name: 'D2', dx: -32, dy: 0, direction: 'input', side: 'left' },
+      { id: 'd3', name: 'D3', dx: -32, dy: 16, direction: 'input', side: 'left' }
     ]
   }
 };

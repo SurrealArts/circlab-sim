@@ -321,6 +321,49 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       break;
     }
 
+    case 'T':
+    case 'Transformer': {
+      // CircuitJS1 TransformerElm: 4-post coupled inductor; f&4=REVERSE, f&8=VERTICAL, f&16=FLIP
+      const isVert = (flags & 8) !== 0;
+      const flip = (flags & 16) ? -1 : 1;
+      const polarity = (flags & 4) ? -1 : 1;
+      const p2 = isVert ? { x: x1, y: y2 } : { x: x2, y: y1 };
+      const defaultW = isVert ? -Math.max(32, Math.abs(x2 - x1)) : Math.max(32, Math.abs(y2 - y1));
+      const wiAttr = attrs.wi !== undefined ? Number(attrs.wi) : NaN;
+      const width = Number.isFinite(wiAttr) && wiAttr !== 0 ? wiAttr : defaultW;
+
+      const dx = p2.x - x1;
+      const dy = p2.y - y1;
+      const dn = Math.max(1, Math.hypot(dx, dy));
+      const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+      const g = -dsign * width * flip;
+      const pt0 = { x: x1, y: y1 };
+      const pt1 = { x: p2.x, y: p2.y };
+      const pt2 = { x: snap16(x1 + (dy * g) / dn), y: snap16(y1 - (dx * g) / dn) };
+      const pt3 = { x: snap16(p2.x + (dy * g) / dn), y: snap16(p2.y - (dx * g) / dn) };
+
+      const l1 = Math.max(1e-9, getNum('in', 0, 4));
+      const ratio = Math.max(0.01, getNum('ra', 1, 1));
+      const l2 = l1 * ratio * ratio;
+      const kAbs = Math.min(0.9999, Math.max(0.01, Math.abs(getNum('co', 4, 0.999))));
+      const comp: ComponentInstance = {
+        id: b.nextId('tx'),
+        refDes: b.nextRef('T'),
+        type: 'transformer',
+        x: snap16((pt0.x + pt3.x) * 0.5),
+        y: snap16((pt0.y + pt3.y) * 0.5),
+        rotation: isVert ? 90 : 0,
+        params: { l1, l2, coupling: polarity * kAbs }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, pt0);
+      bridgePinToCoord(b, comp, 1, pt2);
+      bridgePinToCoord(b, comp, 2, pt1);
+      bridgePinToCoord(b, comp, 3, pt3);
+      rec = { compId: comp.id, pos: pt0 };
+      break;
+    }
+
     case 'd': {
       const c = addTwoPinAligned(
         b,
@@ -871,6 +914,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
     }
 
     case '400':
+    case 'dar':
     case 'Darlington': {
       const isPnp = getNum('pn', 0, 1) < 0;
       const comp: ComponentInstance = {
@@ -1040,7 +1084,6 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       break;
     }
 
-    case '169':
     case 'Gyrator': {
       const comp: ComponentInstance = {
         id: b.nextId('gyr'),
@@ -1056,6 +1099,7 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
       break;
     }
 
+    case 'm':
     case 'mr':
     case 'Memristor': {
       const c = addTwoPinAligned(
@@ -1069,36 +1113,81 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
 
     case '187':
     case 'SparkGap': {
+      const rOn = getNum('on', 0, getNum('rn', 0, 10));
+      const rOff = getNum('of', 1, 1e9);
+      const vBreak = getNum('br', 2, getNum('vb', 2, 1000));
+      const iHold = getNum('ho', 3, 10e-3);
       const c = addTwoPinAligned(
         b,
-        { id: b.nextId('sg'), refDes: b.nextRef('SG'), type: 'sparkGap', x: 0, y: 0, rotation: 0, params: { vBreak: getNum('vb', 0, 1000), rOn: getNum('rn', 1, 10) } },
+        { id: b.nextId('sg'), refDes: b.nextRef('SG'), type: 'sparkGap', x: 0, y: 0, rotation: 0, params: { vBreak, rOn, rOff, iHold } },
         x1, y1, x2, y2
       );
       rec = { compId: c.id, pos: { x: x1, y: y1 } };
       break;
     }
 
-    case '170':
+    case '169':
+    case 'tt':
     case 'TappedTransformer': {
+      const flip = (flags & 1) ? -1 : 1;
+      const hs = 32 * flip;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const dn = Math.max(1, Math.hypot(dx, dy));
+      const dsign = dy === 0 ? (dx >= 0 ? 1 : -1) : (dy >= 0 ? 1 : -1);
+      const ox = (g: number) => snap16((dy * g) / dn * dsign);
+      const oy = (g: number) => snap16(-(dx * g) / dn * dsign);
+      const p0 = { x: x1, y: y1 };
+      const p1 = { x: x1 + ox(-hs * 2), y: y1 + oy(-hs * 2) };
+      const p2 = { x: x2, y: y2 };
+      const p3 = { x: x2 + ox(-hs), y: y2 + oy(-hs) };
+      const p4 = { x: x2 + ox(-hs * 2), y: y2 + oy(-hs * 2) };
+      const l1 = Math.max(1e-9, getNum('in', 0, getNum('l', 0, 4)));
+      const turnsRatio = Math.max(0.05, getNum('ra', 1, 1));
+      const coupling = Math.min(0.9999, Math.max(0.01, getNum('co', 5, getNum('k', 2, 0.99))));
       const comp: ComponentInstance = {
         id: b.nextId('txct'),
         refDes: b.nextRef('T'),
         type: 'tappedTransformer',
+        x: snap16((p0.x + p4.x) * 0.5),
+        y: snap16((p0.y + p4.y) * 0.5),
+        rotation: 0,
+        params: { l1, turnsRatio, coupling }
+      };
+      b.comps.push(comp);
+      bridgePinToCoord(b, comp, 0, p0);
+      bridgePinToCoord(b, comp, 1, p1);
+      bridgePinToCoord(b, comp, 2, p2);
+      bridgePinToCoord(b, comp, 3, p3);
+      bridgePinToCoord(b, comp, 4, p4);
+      rec = { compId: comp.id, pos: p0 };
+      break;
+    }
+
+    case '406':
+    case 'CustomTransformer': {
+      const l1 = Math.max(1e-9, getNum('in', 0, getNum('l', 0, 0.1)));
+      const comp: ComponentInstance = {
+        id: b.nextId('tx3w'),
+        refDes: b.nextRef('T'),
+        type: 'customTransformer',
         x: snap16((x1 + x2) * 0.5),
         y: snap16((y1 + y2) * 0.5),
         rotation: 0,
-        params: { l1: getNum('l', 0, 0.1), turnsRatio: getNum('ra', 1, 1), coupling: getNum('k', 2, 0.999) }
+        params: { l1, ratio1: getNum('r1', 1, 1), ratio2: getNum('r2', 2, 0.5), coupling: getNum('co', 3, 0.999) }
       };
       b.comps.push(comp);
       rec = { compId: comp.id, pos: { x: x1, y: y1 } };
       break;
     }
 
-    case '405':
+    case '200':
+    case 'AM':
     case 'AMSource':
-    case '406':
+    case '201':
+    case 'FM':
     case 'FMSource': {
-      const isFm = code === '406' || code === 'FMSource';
+      const isFm = code === '201' || code === 'FM' || code === 'FMSource';
       const comp: ComponentInstance = {
         id: b.nextId('modv'),
         refDes: b.nextRef('V'),
@@ -1106,12 +1195,124 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
         x: snap16((x1 + x2) * 0.5),
         y: snap16((y1 + y2) * 0.5),
         rotation: 0,
-        params: { amplitude: getNum('maxv', 0, 5), carrierFreq: getNum('fc', 1, 10000), modFreq: getNum('fm', 2, 1000) }
+        params: { amplitude: getNum('maxv', 2, 5), carrierFreq: getNum('fc', 0, 10000), modFreq: getNum('fm', 1, 1000) }
       };
       b.comps.push(comp);
       bridgePinToCoord(b, comp, 0, { x: x2, y: y2 });
       bridgePinToCoord(b, comp, 1, { x: x1, y: y1 });
       rec = { compId: comp.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case '170':
+    case 'sw':
+    case 'Sweep': {
+      const c = addTwoPinAligned(
+        b,
+        {
+          id: b.nextId('swp'),
+          refDes: b.nextRef('V'),
+          type: 'sweepSource',
+          x: 0,
+          y: 0,
+          rotation: 0,
+          params: {
+            fStart: getNum('min', 0, 100),
+            fStop: getNum('max', 1, 10000),
+            sweepTime: Math.max(1e-4, getNum('sw', 2, 0.02)),
+            amplitude: getNum('v', 3, 5),
+            logSweep: (flags & 1) ? 1 : 0,
+            acMag: 1
+          }
+        },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case 'Noise': {
+      const c = addTwoPinAligned(
+        b,
+        { id: b.nextId('noi'), refDes: b.nextRef('VN'), type: 'noiseSource', x: 0, y: 0, rotation: 0, params: { amplitude: getNum('maxv', 0, 1), dcOffset: getNum('bias', 1, 0) } },
+        x1, y1, x2, y2
+      );
+      rec = { compId: c.id, pos: { x: x2, y: y2 } };
+      break;
+    }
+
+    case 'A':
+    case 'Antenna': {
+      const comp: ComponentInstance = {
+        id: b.nextId('ant'),
+        refDes: b.nextRef('ANT'),
+        type: 'antenna',
+        x: x1,
+        y: y1 - 16,
+        rotation: 0,
+        params: { amplitude: getNum('maxv', 2, 2), carrierFreq: getNum('fr', 1, 10000), modFreq: 400, modDepth: 0.7 }
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '172':
+    case 'VarRail': {
+      const mn = getNum('mn', 0, 0);
+      const mx = getNum('mx', 1, 5);
+      const cur = (mn + mx) * 0.5;
+      const comp: ComponentInstance = {
+        id: b.nextId('pwr'),
+        refDes: b.nextRef('PWR'),
+        type: 'powerRail',
+        x: x1,
+        y: y1 - 16,
+        rotation: 0,
+        params: { voltage: cur, name: getStr('lb', 2, 'VVAR') || 'VVAR' }
+      };
+      b.comps.push(comp);
+      b.sliders.push({
+        id: b.nextId('sl'),
+        componentId: comp.id,
+        paramKey: 'voltage',
+        label: String(comp.params.name),
+        min: mn,
+        max: mx > mn ? mx : mn + 5
+      });
+      rec = { compId: comp.id, netName: String(comp.params.name), pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '408':
+    case 'StopTrigger': {
+      const comp: ComponentInstance = {
+        id: b.nextId('trig'),
+        refDes: b.nextRef('TRIG'),
+        type: 'stopTrigger',
+        x: x1 + 16,
+        y: y1,
+        rotation: 0,
+        params: { threshold: getNum('tv', 0, 2.5), edge: 'rising' }
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
+      break;
+    }
+
+    case '368':
+    case 'TestPoint': {
+      const comp: ComponentInstance = {
+        id: b.nextId('tp'),
+        refDes: b.nextRef('TP'),
+        type: 'testPoint',
+        x: x1,
+        y: y1 - 16,
+        rotation: 0,
+        params: { label: getStr('lb', 0, 'TP') || 'TP' }
+      };
+      b.comps.push(comp);
+      rec = { compId: comp.id, pos: { x: x1, y: y1 } };
       break;
     }
 
@@ -1180,42 +1381,101 @@ function ingestElement(b: ImportBuilder, el: RawElement): void {
     case '167': case 'ADC':
     case '161': case 'PhaseComp':
     case '194': case 'Monostable':
-    case '184': case 'AnalogMux':
+    case '184': case 'mux': case 'Multiplexer':
+    case '185': case 'dmux': case 'DeMultiplexer':
+    case '432': case 'AnalogMux':
+    case '155': case 'DFlipFlop':
+    case '156': case 'JKFlipFlop':
+    case '157': case 'ssd': case 'SevenSeg':
+    case '159': case 'as': case 'AnalogSwitch':
+    case '160': case 'as2': case 'AnalogSwitch2':
+    case '171': case 'tl': case 'TransLine':
+    case '178': case 'rl': case 'Relay':
+    case '414': case 'TimeDelayRelay':
+    case '429': case 'dpdt': case 'DPDTSwitch':
+    case '430': case 'CrossSwitch':
+    case '416': case 'MBBSwitch':
+    case '427': case 'ThreePhaseMotor':
+    case '417': case 'Unijunction':
+    case '179': case 'CC2':
+    case 'nor': case 'NortonAmp':
+    case '422': case 'DelayBuffer':
+    case '188': case 'SeqGen':
+    case '189': case 'SipoShift':
+    case '164': case 'ctr': case '421': case 'ctr2': case 'Counter': case 'Counter2':
+    case '197': case 'SevenSegDecoder':
+    case '419': case 'dd': case 'DecimalDisplay':
+    case '212': case 'VCVS':
+    case '213': case 'VCCS':
+    case '214': case 'CCVS':
+    case '215': case 'CCCS':
     case '193': case 'TFlipFlop':
     case '168': case 'Latch':
     case '195': case 'HalfAdder':
     case '196': case 'FullAdder':
-    case '163': case 'DecadeElm':
+    case '163': case 'DecadeElm': case 'RingCounter':
     case '186': case 'PisoShift':
-    case '410': case 'LEDArray':
+    case '405': case '410': case 'LEDArray':
     case '413': case 'SRAM':
-    case '414': case 'ROM':
-    case '403': case 'CustomLogic': {
+    case '436': case 'ROM':
+    case '208': case 'cl': case '403': case 'CustomLogic': {
       const icMap: Record<string, ComponentInstance['type']> = {
         '166': 'dac', DAC: 'dac',
         '167': 'adc', ADC: 'adc',
         '161': 'phaseComp', PhaseComp: 'phaseComp',
         '194': 'monostable', Monostable: 'monostable',
-        '184': 'analogMux', AnalogMux: 'analogMux',
+        '184': 'mux4', mux: 'mux4', Multiplexer: 'mux4',
+        '185': 'demux4', dmux: 'demux4', DeMultiplexer: 'demux4',
+        '432': 'analogMux', AnalogMux: 'analogMux',
+        '155': 'dff', DFlipFlop: 'dff',
+        '156': 'jkff', JKFlipFlop: 'jkff',
+        '157': 'sevenSeg', ssd: 'sevenSeg', SevenSeg: 'sevenSeg',
+        '159': 'analogSwitch', as: 'analogSwitch', AnalogSwitch: 'analogSwitch',
+        '160': 'analogSwitch2', as2: 'analogSwitch2', AnalogSwitch2: 'analogSwitch2',
+        '171': 'tline', tl: 'tline', TransLine: 'tline',
+        '178': 'relay', rl: 'relay', Relay: 'relay',
+        '414': 'timeDelayRelay', TimeDelayRelay: 'timeDelayRelay',
+        '429': 'dpdt', dpdt: 'dpdt', DPDTSwitch: 'dpdt',
+        '430': 'crossSwitch', CrossSwitch: 'crossSwitch',
+        '416': 'mbbSwitch', MBBSwitch: 'mbbSwitch',
+        '427': 'threePhaseMotor', ThreePhaseMotor: 'threePhaseMotor',
+        '417': 'ujt', Unijunction: 'ujt',
+        '179': 'cc2', CC2: 'cc2',
+        nor: 'nortonAmp', NortonAmp: 'nortonAmp',
+        '422': 'delayBuffer', DelayBuffer: 'delayBuffer',
+        '188': 'seqGen', SeqGen: 'seqGen',
+        '189': 'sipoShift', SipoShift: 'sipoShift',
+        '164': 'binCounter', ctr: 'binCounter', '421': 'binCounter', ctr2: 'binCounter', Counter: 'binCounter', Counter2: 'binCounter',
+        '197': 'sevenSegDecoder', SevenSegDecoder: 'sevenSegDecoder',
+        '419': 'decimalDisplay', dd: 'decimalDisplay', DecimalDisplay: 'decimalDisplay',
+        '212': 'vcvs', VCVS: 'vcvs',
+        '213': 'vccs', VCCS: 'vccs',
+        '214': 'ccvs', CCVS: 'ccvs',
+        '215': 'cccs', CCCS: 'cccs',
         '193': 'tff', TFlipFlop: 'tff',
         '168': 'srLatch', Latch: 'srLatch',
         '195': 'halfAdder', HalfAdder: 'halfAdder',
         '196': 'fullAdder', FullAdder: 'fullAdder',
-        '163': 'counter4017', DecadeElm: 'counter4017',
+        '163': 'counter4017', DecadeElm: 'counter4017', RingCounter: 'counter4017',
         '186': 'pisoShift', PisoShift: 'pisoShift',
-        '410': 'ledMatrix', LEDArray: 'ledMatrix',
+        '405': 'ledMatrix', '410': 'ledMatrix', LEDArray: 'ledMatrix',
         '413': 'sram16x4', SRAM: 'sram16x4',
-        '414': 'rom16x4', ROM: 'rom16x4',
-        '403': 'customLogic', CustomLogic: 'customLogic'
+        '436': 'rom16x4', ROM: 'rom16x4',
+        '208': 'customLogic', cl: 'customLogic', '403': 'customLogic', CustomLogic: 'customLogic'
       };
+      const tType = icMap[code];
+      const extraParams: Record<string, number | string> =
+        tType === 'delayBuffer' ? { delay: getNum('dt', 0, 50e-6), vThresh: 2.5, vHigh: 5 } :
+        tType === 'tline' ? { z0: getNum('im', 1, 50), delay: getNum('de', 0, 5e-9) } :
+        { family: '74HC' };
       const comp: ComponentInstance = {
         id: b.nextId('ic'),
         refDes: b.nextRef('U'),
-        type: icMap[code],
+        type: tType,
         x: snap16((x1 + x2) * 0.5),
         y: snap16((y1 + y2) * 0.5),
         rotation: 0,
-        params: { family: '74HC' }
+        params: extraParams
       };
       b.comps.push(comp);
       rec = { compId: comp.id, pos: { x: x1, y: y1 } };
@@ -1472,6 +1732,21 @@ function serializeDocumentElements(doc: CircuitDocument): SerializedElm[] {
         out.push({ xml: `  <l x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" l="${ind}" ic="0"/>`, txt: `l ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${ind} 0`, compId: c.id });
         break;
       }
+      case 'transformer': {
+        const p2 = wp[2] ?? { x: c.x + 32, y: c.y - 16 };
+        const l1 = Math.max(1e-9, Number(c.params.l1 ?? 0.1));
+        const l2 = Math.max(1e-9, Number(c.params.l2 ?? 0.1));
+        const ratio = Math.sqrt(l2 / l1);
+        const k = Number(c.params.coupling ?? 0.999);
+        const fl = k < 0 ? 4 : 0;
+        const wi = Math.max(32, Math.abs(p1.y - p0.y));
+        out.push({
+          xml: `  <T x="${p0.x} ${p0.y} ${p2.x} ${p2.y}" f="${fl}" in="${l1}" ra="${ratio}" co="${Math.abs(k)}" wi="${wi}"/>`,
+          txt: `T ${p0.x} ${p0.y} ${p2.x} ${p2.y} ${fl} ${l1} ${ratio} 0 0 ${Math.abs(k)}`,
+          compId: c.id
+        });
+        break;
+      }
       case 'diode':
         out.push({ xml: `  <d x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="2" mo="default"/>`, txt: `d ${p0.x} ${p0.y} ${p1.x} ${p1.y} 2 default`, compId: c.id });
         break;
@@ -1667,17 +1942,40 @@ function serializeDocumentElements(doc: CircuitDocument): SerializedElm[] {
       case 'memristor':
         out.push({ xml: `  <Memristor x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" rn="${c.params.rOn ?? 100}" rf="${c.params.rOff ?? 16000}"/>`, txt: `mr ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${c.params.rOn ?? 100} ${c.params.rOff ?? 16000}`, compId: c.id });
         break;
-      case 'sparkGap':
-        out.push({ xml: `  <SparkGap x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" vb="${c.params.vBreak ?? 1000}"/>`, txt: `187 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${c.params.vBreak ?? 1000}`, compId: c.id });
+      case 'sparkGap': {
+        const on = Number(c.params.rOn ?? 10);
+        const off = Number(c.params.rOff ?? 1e9);
+        const br = Number(c.params.vBreak ?? 1000);
+        const ho = Number(c.params.iHold ?? 10e-3);
+        out.push({ xml: `  <SparkGap x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" on="${on}" of="${off}" br="${br}" ho="${ho}"/>`, txt: `187 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${on} ${off} ${br} ${ho}`, compId: c.id });
         break;
+      }
       case 'tappedTransformer':
-        out.push({ xml: `  <TappedTransformer x="${c.x - 32} ${c.y} ${c.x + 32} ${c.y}" f="0" l="${c.params.l1 ?? 0.1}" ra="${c.params.turnsRatio ?? 1}"/>`, txt: `170 ${c.x - 32} ${c.y} ${c.x + 32} ${c.y} 0 ${c.params.l1 ?? 0.1} ${c.params.turnsRatio ?? 1}`, compId: c.id });
+        out.push({ xml: `  <tt x="${c.x - 32} ${c.y} ${c.x + 32} ${c.y}" f="0" in="${c.params.l1 ?? 0.1}" ra="${c.params.turnsRatio ?? 1}" co="${c.params.coupling ?? 0.999}"/>`, txt: `169 ${c.x - 32} ${c.y} ${c.x + 32} ${c.y} 0 ${c.params.l1 ?? 0.1} ${c.params.turnsRatio ?? 1} 0 0 0 ${c.params.coupling ?? 0.999}`, compId: c.id });
+        break;
+      case 'customTransformer':
+        out.push({ xml: `  <CustomTransformer x="${c.x - 32} ${c.y} ${c.x + 32} ${c.y}" f="0" in="${c.params.l1 ?? 0.1}"/>`, txt: `406 ${c.x - 32} ${c.y} ${c.x + 32} ${c.y} 0 ${c.params.l1 ?? 0.1}`, compId: c.id });
         break;
       case 'amSource':
-        out.push({ xml: `  <AMSource x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" maxv="${c.params.amplitude ?? 5}" fc="${c.params.carrierFreq ?? 10000}" fm="${c.params.modFreq ?? 1000}"/>`, txt: `405 ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${c.params.amplitude ?? 5}`, compId: c.id });
+        out.push({ xml: `  <AMSource x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" maxv="${c.params.amplitude ?? 5}" fc="${c.params.carrierFreq ?? 10000}" fm="${c.params.modFreq ?? 1000}"/>`, txt: `200 ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${c.params.carrierFreq ?? 10000} ${c.params.modFreq ?? 1000} ${c.params.amplitude ?? 5}`, compId: c.id });
         break;
       case 'fmSource':
-        out.push({ xml: `  <FMSource x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" maxv="${c.params.amplitude ?? 5}" fc="${c.params.carrierFreq ?? 10000}" fm="${c.params.modFreq ?? 1000}"/>`, txt: `406 ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${c.params.amplitude ?? 5}`, compId: c.id });
+        out.push({ xml: `  <FMSource x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" maxv="${c.params.amplitude ?? 5}" fc="${c.params.carrierFreq ?? 10000}" fm="${c.params.modFreq ?? 1000}"/>`, txt: `201 ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${c.params.carrierFreq ?? 10000} ${c.params.modFreq ?? 1000} ${c.params.amplitude ?? 5}`, compId: c.id });
+        break;
+      case 'sweepSource':
+        out.push({ xml: `  <sw x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="1" min="${c.params.fStart ?? 100}" max="${c.params.fStop ?? 10000}" sw="${c.params.sweepTime ?? 0.02}" v="${c.params.amplitude ?? 5}"/>`, txt: `170 ${p1.x} ${p1.y} ${p0.x} ${p0.y} 1 ${c.params.fStart ?? 100} ${c.params.fStop ?? 10000} ${c.params.sweepTime ?? 0.02} ${c.params.amplitude ?? 5}`, compId: c.id });
+        break;
+      case 'noiseSource':
+        out.push({ xml: `  <Noise x="${p1.x} ${p1.y} ${p0.x} ${p0.y}" f="0" maxv="${c.params.amplitude ?? 1}" bias="${c.params.dcOffset ?? 0}"/>`, txt: `Noise ${p1.x} ${p1.y} ${p0.x} ${p0.y} 0 ${c.params.amplitude ?? 1}`, compId: c.id });
+        break;
+      case 'antenna':
+        out.push({ xml: `  <A x="${p0.x} ${p0.y} ${p0.x} ${p0.y - 32}" f="0" fr="${c.params.carrierFreq ?? 10000}" maxv="${c.params.amplitude ?? 2}"/>`, txt: `A ${p0.x} ${p0.y} ${p0.x} ${p0.y - 32} 0`, compId: c.id });
+        break;
+      case 'stopTrigger':
+        out.push({ xml: `  <StopTrigger x="${p0.x} ${p0.y} ${p0.x + 32} ${p0.y}" f="0" tv="${c.params.threshold ?? 2.5}"/>`, txt: `408 ${p0.x} ${p0.y} ${p0.x + 32} ${p0.y} 0 ${c.params.threshold ?? 2.5}`, compId: c.id });
+        break;
+      case 'testPoint':
+        out.push({ xml: `  <TestPoint x="${p0.x} ${p0.y} ${p0.x} ${p0.y - 32}" f="0" lb="${escapeXml(String(c.params.label ?? 'TP'))}"/>`, txt: `368 ${p0.x} ${p0.y} ${p0.x} ${p0.y - 32} 0`, compId: c.id });
         break;
       case 'dcMotor':
         out.push({ xml: `  <DCMotor x="${p0.x} ${p0.y} ${p1.x} ${p1.y}" f="0" r="${c.params.rArm ?? 2}"/>`, txt: `415 ${p0.x} ${p0.y} ${p1.x} ${p1.y} 0 ${c.params.rArm ?? 2}`, compId: c.id });
@@ -1711,15 +2009,55 @@ function serializeDocumentElements(doc: CircuitDocument): SerializedElm[] {
       case 'ledMatrix':
       case 'sram16x4':
       case 'rom16x4':
-      case 'customLogic': {
+      case 'customLogic':
+      case 'dff':
+      case 'jkff':
+      case 'sevenSeg':
+      case 'analogSwitch':
+      case 'analogSwitch2':
+      case 'tline':
+      case 'relay':
+      case 'timeDelayRelay':
+      case 'dpdt':
+      case 'crossSwitch':
+      case 'mbbSwitch':
+      case 'threePhaseMotor':
+      case 'ujt':
+      case 'cc2':
+      case 'nortonAmp':
+      case 'delayBuffer':
+      case 'seqGen':
+      case 'mux4':
+      case 'demux4':
+      case 'sipoShift':
+      case 'binCounter':
+      case 'sevenSegDecoder':
+      case 'decimalDisplay':
+      case 'vcvs':
+      case 'vccs':
+      case 'ccvs':
+      case 'cccs': {
         const map4: Record<string, [string, string]> = {
           dac: ['DAC', '166'], adc: ['ADC', '167'], phaseComp: ['PhaseComp', '161'],
-          monostable: ['Monostable', '194'], analogMux: ['AnalogMux', '184'],
+          monostable: ['Monostable', '194'], analogMux: ['AnalogMux', '432'],
           tff: ['TFlipFlop', '193'], srLatch: ['Latch', '168'],
           halfAdder: ['HalfAdder', '195'], fullAdder: ['FullAdder', '196'],
           counter4017: ['DecadeElm', '163'], pisoShift: ['PisoShift', '186'],
-          ledMatrix: ['LEDArray', '410'], sram16x4: ['SRAM', '413'],
-          rom16x4: ['ROM', '414'], customLogic: ['CustomLogic', '403']
+          ledMatrix: ['LEDArray', '405'], sram16x4: ['SRAM', '413'],
+          rom16x4: ['ROM', '436'], customLogic: ['cl', '208'],
+          dff: ['DFlipFlop', '155'], jkff: ['JKFlipFlop', '156'],
+          sevenSeg: ['ssd', '157'], analogSwitch: ['as', '159'],
+          analogSwitch2: ['as2', '160'], tline: ['tl', '171'],
+          relay: ['rl', '178'], timeDelayRelay: ['TimeDelayRelay', '414'],
+          dpdt: ['dpdt', '429'], crossSwitch: ['CrossSwitch', '430'],
+          mbbSwitch: ['MBBSwitch', '416'], threePhaseMotor: ['ThreePhaseMotor', '427'],
+          ujt: ['Unijunction', '417'], cc2: ['CC2', '179'],
+          nortonAmp: ['nor', 'nor'], delayBuffer: ['DelayBuffer', '422'],
+          seqGen: ['SeqGen', '188'], mux4: ['mux', '184'],
+          demux4: ['dmux', '185'], sipoShift: ['SipoShift', '189'],
+          binCounter: ['ctr', '164'], sevenSegDecoder: ['SevenSegDecoder', '197'],
+          decimalDisplay: ['dd', '419'], vcvs: ['VCVS', '212'],
+          vccs: ['VCCS', '213'], ccvs: ['CCVS', '214'], cccs: ['CCCS', '215']
         };
         const [xTag, tNum] = map4[c.type];
         out.push({ xml: `  <${xTag} x="${c.x - 32} ${c.y} ${c.x + 32} ${c.y}" f="0"/>`, txt: `${tNum} ${c.x - 32} ${c.y} ${c.x + 32} ${c.y} 0`, compId: c.id });

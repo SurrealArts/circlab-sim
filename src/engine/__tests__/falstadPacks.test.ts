@@ -40,10 +40,10 @@ function makeDoc(
   return doc;
 }
 
-describe('All 4 Falstad Component Packs (118 Total Components)', () => {
-  it('registers all 118 component types with 16px-grid-aligned pins and device models', () => {
+describe('All 5 Falstad Component Packs (140 Total Catalog Entries)', () => {
+  it('registers all 140 component types with grid-aligned pins and device models', () => {
     const keys = Object.keys(COMPONENT_CATALOG) as Array<keyof typeof COMPONENT_CATALOG>;
-    expect(keys.length).toBeGreaterThanOrEqual(118);
+    expect(keys.length).toBeGreaterThanOrEqual(140);
     for (const k of keys) {
       const entry = COMPONENT_CATALOG[k];
       expect(entry.type).toBe(k);
@@ -405,5 +405,122 @@ describe('All 4 Falstad Component Packs (118 Total Components)', () => {
     lutE.loadCircuit(lutDoc, true);
     lutE.advanceSteps(4);
     expect(lutE.store.nodeVoltages[lutC.pinNodeMap.get('lut:y0') ?? 0]).toBeGreaterThan(4.0);
+  });
+
+  it('Pack 5: 3-Winding Custom Transformer, CCII+, 4:1 MUX/7-Seg Decoder, CrossSwitch & UJT', () => {
+    // 3-Winding Custom Transformer: 10Vrms 1kHz primary -> secondary1 (1:2 = 20V), secondary2 (1:0.5 = 5V)
+    const txDoc = makeDoc(
+      '3W Xfmr',
+      [
+        { id: 'v1', refDes: 'V1', type: 'acSource', x: 64, y: 160, rotation: 0, params: { amplitude: 10, freq: 1000, acMag: 10 } },
+        { id: 'g0', refDes: 'GND0', type: 'ground', x: 64, y: 208, rotation: 0, params: {} },
+        { id: 't1', refDes: 'T1', type: 'customTransformer', x: 192, y: 160, rotation: 0, params: { l1: 0.1, ratio1: 2, ratio2: 0.5, coupling: 0.999 } },
+        { id: 'g1', refDes: 'GND1', type: 'ground', x: 256, y: 160, rotation: 0, params: {} },
+        { id: 'g2', refDes: 'GND2', type: 'ground', x: 256, y: 208, rotation: 0, params: {} },
+        { id: 'g3', refDes: 'GND3', type: 'ground', x: 336, y: 144, rotation: 0, params: {} },
+        { id: 'g4', refDes: 'GND4', type: 'ground', x: 336, y: 208, rotation: 0, params: {} },
+        { id: 'r1', refDes: 'R1', type: 'resistor', x: 304, y: 128, rotation: 0, params: { resistance: 1000 } },
+        { id: 'r2', refDes: 'R2', type: 'resistor', x: 304, y: 192, rotation: 0, params: { resistance: 1000 } }
+      ],
+      [
+        [['v1', '+'], ['t1', 'p1']],
+        [['v1', '-'], ['t1', 'p2']],
+        [['t1', 's1b'], ['g1', 'gnd']],
+        [['t1', 's2b'], ['g2', 'gnd']],
+        [['t1', 's1a'], ['r1', 'a']],
+        [['t1', 's2a'], ['r2', 'a']]
+      ]
+    );
+    txDoc.netLabels.push(
+      { id: 'nl_s1a', name: 'S1A', x: 224, y: 128 },
+      { id: 'nl_s2a', name: 'S2A', x: 224, y: 176 }
+    );
+    const ac1 = runAcAnalysis(txDoc, { acStartHz: 1000, acStopHz: 1000, acPointsPerDecade: 1 }, 'S1A');
+    const ac2 = runAcAnalysis(txDoc, { acStartHz: 1000, acStopHz: 1000, acPointsPerDecade: 1 }, 'S2A');
+    // 10 * 2 = 20V (+26.02 dBV); 10 * 0.5 = 5V (+13.98 dBV)
+    expect(Math.abs(ac1.magDb[0] - 26.02)).toBeLessThan(0.5);
+    expect(Math.abs(ac2.magDb[0] - 13.98)).toBeLessThan(0.5);
+
+    // CCII+ current conveyor: Y tied to +3.0V, X -> 1k to GND, Z -> 2k to GND => Vx = 3V -> Ix = -3mA -> Iz = 3mA -> Vz = 6V (or polar sign)
+    const ccDoc = makeDoc(
+      'CCII+ Test',
+      [
+        { id: 'v1', refDes: 'V1', type: 'dcVoltage', x: 64, y: 160, rotation: 0, params: { voltage: 3 } },
+        { id: 'g0', refDes: 'GND0', type: 'ground', x: 64, y: 208, rotation: 0, params: {} },
+        { id: 'cc', refDes: 'U1', type: 'cc2', x: 176, y: 144, rotation: 0, params: { polarity: 1 } },
+        { id: 'rx', refDes: 'R1', type: 'resistor', x: 112, y: 192, rotation: 0, params: { resistance: 1000 } },
+        { id: 'gx', refDes: 'GNDX', type: 'ground', x: 80, y: 208, rotation: 0, params: {} },
+        { id: 'rz', refDes: 'R2', type: 'resistor', x: 256, y: 144, rotation: 0, params: { resistance: 2000 } },
+        { id: 'gz', refDes: 'GNDZ', type: 'ground', x: 288, y: 160, rotation: 0, params: {} }
+      ],
+      [
+        [['v1', '+'], ['cc', 'y']],
+        [['cc', 'x'], ['rx', 'b']],
+        [['cc', 'z'], ['rz', 'a']]
+      ]
+    );
+    const ccCompiled = compileTopology(ccDoc);
+    const ccOp = runOpAnalysis(ccCompiled, ccDoc);
+    expect(ccOp.converged).toBe(true);
+    const vx = ccOp.nodeVoltages[ccCompiled.pinNodeMap.get('cc:x') ?? 0] ?? 0;
+    const vz = ccOp.nodeVoltages[ccCompiled.pinNodeMap.get('cc:z') ?? 0] ?? 0;
+    expect(Math.abs(vx - 3)).toBeLessThan(1e-3);
+    expect(Math.abs(Math.abs(vz) - 6)).toBeLessThan(0.05);
+
+    // MUX 4:1 + 7-Seg Decoder + DecimalDisplay sanity
+    const decDoc = makeDoc(
+      '7Seg Decoder',
+      [
+        { id: 'd0', refDes: 'D0', type: 'logicInput', x: 48, y: 80, rotation: 0, params: { state: 1 } },
+        { id: 'd1', refDes: 'D1', type: 'logicInput', x: 48, y: 96, rotation: 0, params: { state: 1 } },
+        { id: 'd2', refDes: 'D2', type: 'logicInput', x: 48, y: 112, rotation: 0, params: { state: 0 } },
+        { id: 'd3', refDes: 'D3', type: 'logicInput', x: 48, y: 128, rotation: 0, params: { state: 0 } },
+        { id: 'dec', refDes: 'U1', type: 'sevenSegDecoder', x: 176, y: 112, rotation: 0, params: { family: '74HC' } },
+        { id: 'disp', refDes: 'DISP1', type: 'decimalDisplay', x: 304, y: 112, rotation: 0, params: {} }
+      ],
+      [
+        [['d0', 'out'], ['dec', 'd0']],
+        [['d1', 'out'], ['dec', 'd1']],
+        [['d2', 'out'], ['dec', 'd2']],
+        [['d3', 'out'], ['dec', 'd3']],
+        [['d0', 'out'], ['disp', 'd0']],
+        [['d1', 'out'], ['disp', 'd1']]
+      ]
+    );
+    const decC = compileTopology(decDoc);
+    const decE = new LiveSimEngine();
+    decE.loadCircuit(decDoc, true);
+    decE.advanceSteps(5);
+    // Digit 3: segments a, b, c, d, g ON; e, f OFF (0x4F)
+    expect(decE.store.nodeVoltages[decC.pinNodeMap.get('dec:a') ?? 0]).toBeGreaterThan(4.0);
+    expect(decE.store.nodeVoltages[decC.pinNodeMap.get('dec:f') ?? 0]).toBeLessThan(1.0);
+    expect(decE.store.visualStates.get('disp')?.hexValue).toBe(3);
+
+    // CrossSwitch toggle check
+    const xswDoc = makeDoc(
+      'CrossSwitch',
+      [
+        { id: 'v1', refDes: 'V1', type: 'dcVoltage', x: 64, y: 144, rotation: 0, params: { voltage: 5 } },
+        { id: 'x1', refDes: 'SW1', type: 'crossSwitch', x: 160, y: 128, rotation: 0, params: { crossed: 0 } },
+        { id: 'rl', refDes: 'R1', type: 'resistor', x: 256, y: 128, rotation: 0, params: { resistance: 1000 } }
+      ],
+      [
+        [['v1', '+'], ['x1', 'a1']],
+        [['v1', '-'], ['x1', 'a2']],
+        [['x1', 'b1'], ['rl', 'a']],
+        [['x1', 'b2'], ['rl', 'b']]
+      ]
+    );
+    xswDoc.components.push({ id: 'g0', refDes: 'GND0', type: 'ground', x: 64, y: 192, rotation: 0, params: {} });
+    const xC = compileTopology(xswDoc);
+    const xE = new LiveSimEngine();
+    xE.loadCircuit(xswDoc, true);
+    xE.advanceSteps(3);
+    const vB1Before = xE.store.nodeVoltages[xC.pinNodeMap.get('x1:b1') ?? 0] ?? 0;
+    expect(vB1Before).toBeGreaterThan(4.5);
+    xE.toggleInteractive('x1');
+    xE.advanceSteps(3);
+    const vB1After = xE.store.nodeVoltages[xC.pinNodeMap.get('x1:b1') ?? 0] ?? 0;
+    expect(vB1After).toBeLessThan(0.5);
   });
 });

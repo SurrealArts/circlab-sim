@@ -436,3 +436,57 @@ export const OptocouplerModel: DeviceModel = {
     ctx.state.powerW = Math.abs(ctx.state.vJunc1 * iLed + vce * ice);
   }
 };
+
+/** 2N2646 Unijunction Transistor (UJT) — Pins: [E (0), B2 (1), B1 (2)]. */
+export const UjtModel: DeviceModel = {
+  extraVarCount: () => 0,
+  internalNodeCount: () => 0,
+  isNonlinear: () => true,
+  isDynamic: () => false,
+  stampNonlinear(ctx: NonlinearStampContext): boolean {
+    const eta = Math.min(0.92, Math.max(0.2, getNum(ctx.comp, 'eta', 0.65, ctx.params)));
+    const rBB = Math.max(200, getNum(ctx.comp, 'rBB', 6000, ctx.params));
+    const vValley = Math.max(0.3, getNum(ctx.comp, 'vValley', 1.5, ctx.params));
+    const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 20, ctx.params));
+    const [nE, nB2, nB1] = ctx.nodes;
+
+    const vb2b1 = nodeV(ctx.xPrev, nB2) - nodeV(ctx.xPrev, nB1);
+    const veb1 = nodeV(ctx.xPrev, nE) - nodeV(ctx.xPrev, nB1);
+    const vPeak = Math.max(0.7, eta * Math.max(0, vb2b1) + 0.6);
+
+    ctx.mna.stampConductance(nB2, nB1, 1 / rBB);
+    if (ctx.state.latch === 1 || veb1 >= vPeak) {
+      if (!ctx.isDc && ctx.state.latch === 0) ctx.state.latch = 1;
+      const gOn = 1 / rOn;
+      ctx.mna.stampConductance(nE, nB1, gOn);
+      ctx.mna.stampCurrentSource(nE, nB1, -gOn * vValley);
+      ctx.state.region = 'FIRED';
+    } else {
+      ctx.mna.stampConductance(nE, nB1, 1e-8);
+      ctx.state.region = 'CUTOFF';
+    }
+    ctx.state.visual.operatingRegion = ctx.state.region;
+    return true;
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const eta = Math.min(0.92, Math.max(0.2, getNum(ctx.comp, 'eta', 0.65, ctx.params)));
+    const rBB = Math.max(200, getNum(ctx.comp, 'rBB', 6000, ctx.params));
+    const vValley = Math.max(0.3, getNum(ctx.comp, 'vValley', 1.5, ctx.params));
+    const rOn = Math.max(1, getNum(ctx.comp, 'rOn', 20, ctx.params));
+    const [nE, nB2, nB1] = ctx.nodes;
+    const vb2b1 = nodeV(ctx.x, nB2) - nodeV(ctx.x, nB1);
+    const veb1 = nodeV(ctx.x, nE) - nodeV(ctx.x, nB1);
+    const vPeak = Math.max(0.7, eta * Math.max(0, vb2b1) + 0.6);
+    if (ctx.state.latch === 1) {
+      if (veb1 < vValley) ctx.state.latch = 0;
+    } else if (veb1 >= vPeak) {
+      ctx.state.latch = 1;
+    }
+    const iBB = vb2b1 / rBB;
+    const iE = ctx.state.latch === 1 ? Math.max(0, (veb1 - vValley) / rOn) : veb1 * 1e-8;
+    ctx.state.pinCurrents[0] = iE;
+    ctx.state.pinCurrents[1] = iBB;
+    ctx.state.pinCurrents[2] = -(iBB + iE);
+    ctx.state.powerW = Math.abs(vb2b1 * iBB + veb1 * iE);
+  }
+};

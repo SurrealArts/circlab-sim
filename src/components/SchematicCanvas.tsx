@@ -539,7 +539,13 @@ export function SchematicCanvas({
           else if (doc.wires.some((w) => w.id === id)) dragWires.add(id);
         }
 
-        const isSwitch = comp.type === 'spst' || comp.type === 'spdt' || comp.type === 'dpdt' || comp.type === 'logicInput';
+        const isSwitch =
+          comp.type === 'spst' ||
+          comp.type === 'spdt' ||
+          comp.type === 'dpdt' ||
+          comp.type === 'crossSwitch' ||
+          comp.type === 'mbbSwitch' ||
+          comp.type === 'logicInput';
         if (comp.type === 'pushbutton') onSetLiveParam(comp.id, 'pressed', 1);
 
         interactionRef.current.dragState = {

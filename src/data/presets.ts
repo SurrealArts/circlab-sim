@@ -373,6 +373,41 @@ function buildBridgeRectifierPsu(): CircuitDocument {
   return b.doc;
 }
 
+// 11. Tesla Coil (Dual Transformer + Spark Gap)
+function buildTeslaCoil(): CircuitDocument {
+  const b = new SchematicBuilder('Tesla Coil (Spark-Gap Resonant Step-Up)', { tranStop: 2e-3, tranMaxStep: 1e-7 });
+  b.add({ id: 'vac', refDes: 'V1', type: 'acSource', x: 80, y: 192, rotation: 0, params: { waveform: 'sine', amplitude: 170, freq: 60, acMag: 1 } })
+    .add({ id: 'g0', refDes: 'GND0', type: 'ground', x: 80, y: 240, rotation: 0, params: {} })
+    .add({ id: 'r1', refDes: 'R1', type: 'resistor', x: 144, y: 160, rotation: 0, params: { resistance: 10 } })
+    .add({ id: 't1', refDes: 'T1', type: 'transformer', x: 240, y: 176, rotation: 0, params: { l1: 4, l2: 40000, coupling: 0.999 } })
+    .add({ id: 'g1', refDes: 'GND1', type: 'ground', x: 208, y: 224, rotation: 0, params: {} })
+    .add({ id: 'g2', refDes: 'GND2', type: 'ground', x: 272, y: 256, rotation: 0, params: {} })
+    .add({ id: 'sg1', refDes: 'SG1', type: 'sparkGap', x: 352, y: 192, rotation: 90, params: { vBreak: 9600, rOn: 10, rOff: 1e9, iHold: 10e-3 } })
+    .add({ id: 'c1', refDes: 'C1', type: 'capacitor', x: 416, y: 160, rotation: 0, params: { capacitance: 20e-9 } })
+    .add({ id: 't2', refDes: 'T2', type: 'transformer', x: 512, y: 176, rotation: 0, params: { l1: 10e-6, l2: 10e-3, coupling: 0.25 } })
+    .add({ id: 'c2', refDes: 'C2', type: 'capacitor', x: 560, y: 112, rotation: 90, params: { capacitance: 25e-12 } })
+    .add({ id: 'r2', refDes: 'R2', type: 'resistor', x: 560, y: 240, rotation: 90, params: { resistance: 0.1 } })
+    .add({ id: 'g3', refDes: 'GND3', type: 'ground', x: 560, y: 288, rotation: 0, params: {} })
+    .add({ id: 'g4', refDes: 'GND4', type: 'ground', x: 624, y: 288, rotation: 0, params: {} })
+    .wire('vac', '+', 'r1', 'a')
+    .wire('r1', 'b', 't1', 'p1')
+    .wire('t1', 'p2', 'g1', 'gnd')
+    .wire('t1', 's1', 'sg1', 'a')
+    .wire('sg1', 'a', 'c1', 'a')
+    .wire('c1', 'b', 't2', 'p1')
+    .wire('t1', 's2', 'g2', 'gnd')
+    .wire('g2', 'gnd', 'sg1', 'b')
+    .wire('sg1', 'b', 't2', 'p2')
+    .wire('t2', 's1', 'c2', 'b')
+    .wire('c2', 'a', 'g4', 'gnd')
+    .wire('t2', 's2', 'r2', 'a')
+    .label('sg1', 'a', 'HV_GAP')
+    .label('t2', 's1', 'SEC_HV')
+    .probe(1, 'HV_GAP', 'Spark Gap HV')
+    .probe(2, 'SEC_HV', 'Tesla Secondary');
+  return b.doc;
+}
+
 export const PRESET_LIBRARY: PresetEntry[] = [
   {
     id: 'basic-divider-led',
@@ -443,5 +478,12 @@ export const PRESET_LIBRARY: PresetEntry[] = [
     category: 'Power',
     description: 'Peak rectifier with filter capacitor & 7805 5V regulator under 100Ω load',
     doc: buildBridgeRectifierPsu()
+  },
+  {
+    id: 'tesla-coil',
+    name: '11. Tesla Coil (Dual Transformer + Spark Gap)',
+    category: 'Power',
+    description: '60Hz step-up transformer charging 9.6kV spark gap & resonant air-core Tesla coil',
+    doc: buildTeslaCoil()
   }
 ];

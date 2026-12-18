@@ -441,3 +441,85 @@ export const CccsModel: DeviceModel = {
     ctx.state.pinCurrents[3] = -gain * iSense;
   }
 };
+
+/** Frequency Sweep Generator (linear or logarithmic chirp repeating each sweepTime). */
+export const SweepSourceModel: DeviceModel = {
+  extraVarCount: () => 1,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const amp = resolveVal(ctx.comp, 'amplitude', 5, ctx.params);
+    const fStart = Math.max(0.1, resolveVal(ctx.comp, 'fStart', 100, ctx.params));
+    const fStop = Math.max(fStart, resolveVal(ctx.comp, 'fStop', 10000, ctx.params));
+    const sweepTime = Math.max(1e-4, resolveVal(ctx.comp, 'sweepTime', 0.02, ctx.params));
+    const isLog = Number(ctx.comp.params.logSweep ?? 1) === 1;
+    const tMod = ((ctx.time % sweepTime) + sweepTime) % sweepTime;
+    let phase = 0;
+    if (isLog && fStop > fStart) {
+      const k = Math.log(fStop / fStart) / sweepTime;
+      phase = 2 * Math.PI * fStart * ((Math.exp(k * tMod) - 1) / k);
+    } else {
+      const slope = (fStop - fStart) / sweepTime;
+      phase = 2 * Math.PI * (fStart * tMod + 0.5 * slope * tMod * tMod);
+    }
+    const v = ctx.time === 0 ? 0 : amp * Math.sin(phase);
+    ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], v * ctx.sourceScale);
+  },
+  stampAC(ctx: AcStampContext) {
+    const acMag = resolveVal(ctx.comp, 'acMag', 1, ctx.params);
+    ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], acMag, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const i = ctx.x[ctx.extraRows[0]];
+    ctx.state.pinCurrents[0] = i;
+    ctx.state.pinCurrents[1] = -i;
+  }
+};
+
+/** Deterministic White Noise Voltage Source. */
+export const NoiseSourceModel: DeviceModel = {
+  extraVarCount: () => 1,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const amp = resolveVal(ctx.comp, 'amplitude', 1, ctx.params);
+    const offset = resolveVal(ctx.comp, 'dcOffset', 0, ctx.params);
+    const seed = Math.sin(ctx.time * 1e6 * 12.9898 + 0.37) * 43758.5453;
+    const noise = ctx.time === 0 ? 0 : (seed - Math.floor(seed)) * 2 - 1;
+    ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], (offset + amp * noise) * ctx.sourceScale);
+  },
+  stampAC(ctx: AcStampContext) {
+    const amp = resolveVal(ctx.comp, 'amplitude', 1, ctx.params);
+    ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], amp, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    const i = ctx.x[ctx.extraRows[0]];
+    ctx.state.pinCurrents[0] = i;
+    ctx.state.pinCurrents[1] = -i;
+  }
+};
+
+/** Ground-Referenced RF Receiving Antenna Source (1-pin). */
+export const AntennaModel: DeviceModel = {
+  extraVarCount: () => 1,
+  internalNodeCount: () => 0,
+  isNonlinear: () => false,
+  isDynamic: () => true,
+  stampLinear(ctx: StampContext) {
+    const amp = resolveVal(ctx.comp, 'amplitude', 2, ctx.params);
+    const fc = Math.max(1, resolveVal(ctx.comp, 'carrierFreq', 10000, ctx.params));
+    const fm = Math.max(0.1, resolveVal(ctx.comp, 'modFreq', 400, ctx.params));
+    const depth = Math.max(0, Math.min(1.5, resolveVal(ctx.comp, 'modDepth', 0.7, ctx.params)));
+    const v = ctx.time === 0 ? 0 : amp * (1 + depth * Math.sin(2 * Math.PI * fm * ctx.time)) * Math.sin(2 * Math.PI * fc * ctx.time);
+    ctx.mna.stampVoltageSource(ctx.nodes[0], 0, ctx.extraRows[0], v * ctx.sourceScale);
+  },
+  stampAC(ctx: AcStampContext) {
+    const amp = resolveVal(ctx.comp, 'amplitude', 2, ctx.params);
+    ctx.mna.stampVoltageSource(ctx.nodes[0], 0, ctx.extraRows[0], amp, 0);
+  },
+  updateHistory(ctx: HistoryUpdateContext) {
+    ctx.state.pinCurrents[0] = ctx.x[ctx.extraRows[0]];
+  }
+};

@@ -7,9 +7,9 @@ import { exportSpiceNetlist, importSpiceNetlist } from '../io/spiceNetlist';
 import { LiveSimEngine } from '../solver/liveEngine';
 import { runOpAnalysis } from '../solver/opSolver';
 
-describe('SPICE/Falstad Interop, Exporters & 10 Curated Presets', () => {
-  it('validates all 10 curated presets have 0 ERC errors, converge .op, and advance 50 Live steps cleanly', () => {
-    expect(PRESET_LIBRARY).toHaveLength(10);
+describe('SPICE/Falstad Interop, Exporters & 11 Curated Presets', () => {
+  it('validates all 11 curated presets have 0 ERC errors, converge .op, and advance 50 Live steps cleanly', () => {
+    expect(PRESET_LIBRARY).toHaveLength(11);
     for (const preset of PRESET_LIBRARY) {
       const compiled = compileTopology(preset.doc);
       const errors = compiled.ercDiagnostics.filter((d) => d.severity === 'error');
@@ -157,5 +157,58 @@ describe('SPICE/Falstad Interop, Exporters & 10 Curated Presets', () => {
       );
       expect(Math.abs(closest - v)).toBeLessThan(1e-4);
     }
+  });
+
+  it('imports Falstad Tesla Coil XML with dual <T> transformers and 9.6kV <SparkGap>, solves cleanly, and round-trips <T>', () => {
+    const teslaXml = `<cir f="1" ts="1e-8">
+  <v x="64 224 64 128" f="0" wf="1" fr="60" maxv="170"/>
+  <r x="64 128 128 128" f="0" r="10"/>
+  <g x="64 224 64 272" f="0"/>
+  <T x="160 128 224 128" f="0" in="4" ra="100" co="0.999" wi="64"/>
+  <g x="160 192 160 224" f="0"/>
+  <w x="128 128 160 128" f="0"/>
+  <SparkGap x="288 128 288 224" f="0" on="10" of="1000000000" br="9600" ho="0.01"/>
+  <w x="224 128 288 128" f="0"/>
+  <w x="224 192 288 224" f="0"/>
+  <g x="288 224 288 272" f="0"/>
+  <c x="288 128 352 128" f="0" c="2e-8"/>
+  <T x="352 128 416 128" f="0" in="0.00001" ra="31.6227" co="0.25" wi="64"/>
+  <w x="288 224 352 192" f="0"/>
+  <c x="416 64 416 128" f="0" c="2.5e-11"/>
+  <r x="416 192 416 240" f="0" r="0.1"/>
+  <g x="416 240 416 272" f="0"/>
+  <g x="480 240 480 272" f="0"/>
+  <w x="416 64 480 64" f="0"/>
+  <w x="480 64 480 240" f="0"/>
+  <o en="6" sp="64" f="2" p="0"><p v="0" sc="10000"/></o>
+  <o en="13" sp="64" f="2" p="1"><p v="0" sc="1000"/></o>
+</cir>`;
+    const doc = importFalstad(teslaXml);
+    const xfmrs = doc.components.filter((c) => c.type === 'transformer');
+    expect(xfmrs).toHaveLength(2);
+    expect(Number(xfmrs[0].params.l1)).toBeCloseTo(4, 5);
+    expect(Number(xfmrs[0].params.l2)).toBeCloseTo(40000, 0);
+    expect(Number(xfmrs[1].params.coupling)).toBeCloseTo(0.25, 3);
+
+    const sg = doc.components.find((c) => c.type === 'sparkGap')!;
+    expect(sg).toBeDefined();
+    expect(Number(sg.params.vBreak)).toBe(9600);
+    expect(Number(sg.params.rOn)).toBe(10);
+    expect(doc.probes.length).toBeGreaterThanOrEqual(2);
+
+    const compiled = compileTopology(doc);
+    expect(compiled.ercDiagnostics.filter((d) => d.severity === 'error')).toHaveLength(0);
+    const eng = new LiveSimEngine();
+    eng.loadCircuit(doc, true);
+    eng.advanceSteps(30);
+    for (const v of eng.store.nodeVoltages) {
+      expect(Number.isFinite(v)).toBe(true);
+    }
+
+    const exported = exportFalstadXml(doc);
+    expect(exported).toContain('<T ');
+    expect(exported).toContain('br="9600"');
+    const reDoc = importFalstad(exported);
+    expect(reDoc.components.filter((c) => c.type === 'transformer')).toHaveLength(2);
   });
 });

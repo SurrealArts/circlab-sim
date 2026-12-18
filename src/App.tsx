@@ -236,7 +236,8 @@ export function App() {
         if (c.id !== compId) return c;
         const p = { ...c.params };
         if (c.type === 'spst') p.closed = Number(p.closed ?? 0) === 1 ? 0 : 1;
-        else if (c.type === 'spdt' || c.type === 'dpdt') p.position = Number(p.position ?? 0) === 1 ? 0 : 1;
+        else if (c.type === 'spdt' || c.type === 'dpdt' || c.type === 'mbbSwitch') p.position = Number(p.position ?? 0) === 1 ? 0 : 1;
+        else if (c.type === 'crossSwitch') p.crossed = Number(p.crossed ?? 0) === 1 ? 0 : 1;
         else if (c.type === 'logicInput') p.state = Number(p.state ?? 0) === 1 ? 0 : 1;
         return { ...c, params: p };
       })
