@@ -39,10 +39,12 @@ export function ReferenceDialog({ open, onClose }: ReferenceDialogProps) {
           <section className="card">
             <h4 className="card-title" style={{ marginBottom: 6 }}>Placement &amp; Canvas Hotkeys</h4>
             <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.65 }}>
-              <li><code>W</code> — Wire Tool (double-click wire to pinch vertex)</li>
+              <li><code>V</code> / <code>W</code> / <code>X</code> — Select / Wire (double-click bend) / Delete</li>
               <li><code>R</code> / <code>C</code> / <code>L</code> — Resistor / Capacitor / Inductor</li>
               <li><code>D</code> / <code>Q</code> / <code>A</code> — Diode / NPN BJT / Op-Amp</li>
-              <li><code>V</code> / <code>G</code> — DC Voltage Source / Ground (0V)</li>
+              <li><code>B</code> / <code>G</code> — DC Voltage Source / Ground (0V)</li>
+              <li><code>P</code> / <code>N</code> — Probe / Net Label</li>
+              <li><code>Ctrl+D</code> — Duplicate selected component(s)</li>
               <li><code>M</code> / <code>Alt+Drag</code> — Detach &amp; Move without rubber-banding</li>
               <li><code>Space</code> — Pan Canvas (or flip wire elbow)</li>
               <li><code>Ctrl+Z</code> / <code>Ctrl+Y</code> — Undo / Redo</li>

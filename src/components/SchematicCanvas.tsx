@@ -40,6 +40,28 @@ interface SchematicCanvasProps {
   onSimRateChange: (rate: number) => void;
   fitSignal: number;
   focusPoint: Point | null;
+  hasSpeaker?: boolean;
+  speakerAudioOn?: boolean;
+  onToggleSpeakerAudio?: () => void;
+  onStopTriggered?: () => void;
+}
+
+function pruneSelectionFromDoc(doc: CircuitDocument, removeIds: Set<string>): CircuitDocument {
+  const removedComps = doc.components.filter((c) => removeIds.has(c.id));
+  const removedRefs = new Set(removedComps.map((c) => c.refDes));
+  return {
+    ...doc,
+    components: doc.components.filter((c) => !removeIds.has(c.id)),
+    wires: doc.wires.filter((w) => !removeIds.has(w.id)),
+    netLabels: doc.netLabels.filter((nl) => !removeIds.has(nl.id)),
+    sliders: doc.sliders.filter((s) => !removeIds.has(s.componentId)),
+    probes: doc.probes.filter((p) => {
+      if ((p.kind === 'current' || p.kind === 'power') && (removeIds.has(p.targetA) || removedRefs.has(p.targetA))) {
+        return false;
+      }
+      return true;
+    })
+  };
 }
 
 export function SchematicCanvas({
@@ -59,7 +81,11 @@ export function SchematicCanvas({
   simRate,
   onSimRateChange,
   fitSignal,
-  focusPoint
+  focusPoint,
+  hasSpeaker = false,
+  speakerAudioOn = false,
+  onToggleSpeakerAudio,
+  onStopTriggered
 }: SchematicCanvasProps) {
   const gridCanvasRef = useRef<HTMLCanvasElement>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -79,6 +105,7 @@ export function SchematicCanvas({
     world: Point;
     compId?: string;
     wireId?: string;
+    netLabelId?: string;
     segIdx?: number;
     nodeId?: number;
   } | null>(null);
@@ -100,8 +127,9 @@ export function SchematicCanvas({
         moved: boolean;
         toggleOnReleaseCompId: string | null;
       }
-    | { kind: 'wireVertex'; wireId: string; vertexIdx: number; origDoc: CircuitDocument; moved: boolean }
-    | { kind: 'wireSegment'; wireId: string; segIdx: number; origDoc: CircuitDocument; moved: boolean };
+    | { kind: 'netLabel'; id: string; startWorld: Point; origDoc: CircuitDocument; moved: boolean }
+    | { kind: 'wireVertex'; wireId: string; vertexIdx: number; startWorld: Point; origDoc: CircuitDocument; moved: boolean }
+    | { kind: 'wireSegment'; wireId: string; segIdx: number; startWorld: Point; origDoc: CircuitDocument; moved: boolean };
 
   // Mutable interaction state for 60fps rAF loop
   const interactionRef = useRef<{
@@ -196,13 +224,21 @@ export function SchematicCanvas({
     interactionRef.current.gridDirty = true;
   }, [focusPoint]);
 
-  // 60fps Canvas Loop (runs LiveSimEngine stepFrame + Layer 0/1 rendering)
+  // 60fps Canvas Loop (runs LiveSimEngine stepRealTime + Layer 0/1 rendering)
   useEffect(() => {
     let rafId = 0;
+    let lastTickMs = performance.now();
     let lastReadoutMs = 0;
+    let prevStopTriggered = engine.store.stopTriggered;
 
     const tick = (now: number) => {
-      engine.stepFrame(36, 8);
+      const elapsedSec = Math.max(0, Math.min(0.1, (now - lastTickMs) / 1000));
+      lastTickMs = now;
+      engine.stepRealTime(elapsedSec, 8);
+      if (!prevStopTriggered && engine.store.stopTriggered) {
+        onStopTriggered?.();
+      }
+      prevStopTriggered = engine.store.stopTriggered;
 
       const gridC = gridCanvasRef.current;
       const activeC = activeCanvasRef.current;
@@ -263,7 +299,7 @@ export function SchematicCanvas({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [doc, compiled, engine, selectedIds, tool, showVoltages, showCurrentDots, showPowerHeatmap, showOpOverlays, colorblindSafe]);
+  }, [doc, compiled, engine, selectedIds, tool, showVoltages, showCurrentDots, showPowerHeatmap, showOpOverlays, colorblindSafe, onStopTriggered]);
 
   // ResizeObserver for crisp HiDPI grid redraw
   useEffect(() => {
@@ -315,6 +351,31 @@ export function SchematicCanvas({
         onSelectIds(new Set());
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        const sources = doc.components.filter((c) => selectedIds.has(c.id));
+        if (sources.length > 0) {
+          const typeCounts = new Map<string, number>();
+          for (const c of doc.components) typeCounts.set(c.type, (typeCounts.get(c.type) ?? 0) + 1);
+          const stamp = Date.now().toString(36);
+          const copies: ComponentInstance[] = sources.map((src, idx) => {
+            const cat = COMPONENT_CATALOG[src.type];
+            const n = (typeCounts.get(src.type) ?? 0) + 1;
+            typeCounts.set(src.type, n);
+            return {
+              ...structuredClone(src),
+              id: `c_${stamp}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+              refDes: `${cat.refPrefix}${n}`,
+              x: src.x + 32,
+              y: src.y + 32
+            };
+          });
+          onChangeDoc({ ...doc, components: [...doc.components, ...copies] }, true);
+          onSelectIds(new Set(copies.map((c) => c.id)));
+        }
+        return;
+      }
+
       const k = e.key.toLowerCase();
       if (k === 'v') onToolChange('select');
       else if (k === 'h') onToolChange('pan');
@@ -326,33 +387,29 @@ export function SchematicCanvas({
       else if (k === 'r' && !e.ctrlKey && !e.metaKey) {
         if (typeof tool === 'object' && 'place' in tool) {
           placeGhostRotRef.current = ((placeGhostRotRef.current + 90) % 360) as 0 | 90 | 180 | 270;
-        } else if (selectedIds.size === 1) {
-          const id = Array.from(selectedIds)[0];
+        } else if (selectedIds.size >= 1 && doc.components.some((c) => selectedIds.has(c.id))) {
           const next = {
             ...doc,
             components: doc.components.map((c) =>
-              c.id === id ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) } : c
+              selectedIds.has(c.id) ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) } : c
             )
           };
           onChangeDoc(next, true);
         } else {
           onToolChange({ place: 'resistor' });
         }
-      } else if (k === 'c' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'capacitor' });
+      } else if (k === 'b' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'dcVoltage' });
+      else if (k === 'c' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'capacitor' });
       else if (k === 'l') onToolChange({ place: 'inductor' });
       else if (k === 'g') onToolChange({ place: 'ground' });
-      else if (k === 'd') onToolChange({ place: 'diode' });
+      else if (k === 'd' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'diode' });
       else if (k === 'q') onToolChange({ place: 'npn' });
       else if (k === 'a' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'opamp' });
       else if (k === 'n') onToolChange('netLabel');
       else if (k === 's' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'spst' });
       else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedIds.size > 0) {
-          onChangeDoc({
-            ...doc,
-            components: doc.components.filter((c) => !selectedIds.has(c.id)),
-            wires: doc.wires.filter((w) => !selectedIds.has(w.id))
-          }, true);
+          onChangeDoc(pruneSelectionFromDoc(doc, selectedIds), true);
           onSelectIds(new Set());
         }
       }
@@ -384,7 +441,7 @@ export function SchematicCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [doc, selectedIds, onToolChange, onSelectIds, onChangeDoc, fitView, onSetLiveParam]);
+  }, [doc, selectedIds, tool, onToolChange, onSelectIds, onChangeDoc, fitView, onSetLiveParam]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = activeCanvasRef.current;
@@ -462,6 +519,7 @@ export function SchematicCanvas({
           kind: 'wireVertex',
           wireId: hit.wireId,
           vertexIdx: hit.vertexIdx,
+          startWorld: world,
           origDoc: structuredClone(doc),
           moved: false
         };
@@ -486,10 +544,10 @@ export function SchematicCanvas({
     }
 
     if (tool === 'delete') {
-      if (hit?.kind === 'component') {
-        onChangeDoc({ ...doc, components: doc.components.filter((c) => c.id !== hit.id) }, true);
+      if (hit?.kind === 'component' || hit?.kind === 'netLabel') {
+        onChangeDoc(pruneSelectionFromDoc(doc, new Set([hit.id])), true);
       } else if (hit?.kind === 'wire') {
-        onChangeDoc({ ...doc, wires: doc.wires.filter((w) => w.id !== hit.id) }, true);
+        onChangeDoc(pruneSelectionFromDoc(doc, new Set([hit.id])), true);
       }
       return;
     }
@@ -498,6 +556,11 @@ export function SchematicCanvas({
       if (hit?.kind === 'wire' && compiled) {
         const nName = compiled.nodeNames[hit.nodeId] ?? 'GND';
         interactionRef.current.probeDragStartNode = nName;
+      } else if (hit?.kind === 'pin' && compiled) {
+        const nid = compiled.pinNodeMap.get(`${hit.compId}:${hit.pinId}`);
+        if (nid !== undefined) {
+          interactionRef.current.probeDragStartNode = compiled.nodeNames[nid] ?? 'GND';
+        }
       } else if (hit?.kind === 'component') {
         onAddProbe(e.altKey ? 'power' : 'current', hit.id);
       }
@@ -511,6 +574,19 @@ export function SchematicCanvas({
         kind: 'wireVertex',
         wireId: hit.wireId,
         vertexIdx: hit.vertexIdx,
+        startWorld: world,
+        origDoc: structuredClone(doc),
+        moved: false
+      };
+      return;
+    }
+
+    if (hit?.kind === 'netLabel') {
+      onSelectIds(new Set([hit.id]));
+      interactionRef.current.dragState = {
+        kind: 'netLabel',
+        id: hit.id,
+        startWorld: world,
         origDoc: structuredClone(doc),
         moved: false
       };
@@ -565,12 +641,10 @@ export function SchematicCanvas({
         kind: 'wireSegment',
         wireId: hit.id,
         segIdx: hit.segIdx,
+        startWorld: world,
         origDoc: structuredClone(doc),
         moved: false
       };
-      if (compiled && hit.nodeId > 0) {
-        interactionRef.current.probeDragStartNode = compiled.nodeNames[hit.nodeId] ?? null;
-      }
     } else if (hit?.kind === 'pin') {
       interactionRef.current.wireStart = hit.pos;
       interactionRef.current.wirePreview = [hit.pos, hit.pos];
@@ -648,7 +722,16 @@ export function SchematicCanvas({
           });
           if (next !== ds.origDoc) onChangeDoc(next, false);
         }
+      } else if (ds.kind === 'netLabel') {
+        if (!ds.moved && Math.hypot(world.x - ds.startWorld.x, world.y - ds.startWorld.y) < 5) return;
+        ds.moved = true;
+        const sn = snapPoint(world);
+        onChangeDoc({
+          ...ds.origDoc,
+          netLabels: ds.origDoc.netLabels.map((nl) => (nl.id === ds.id ? { ...nl, x: sn.x, y: sn.y } : nl))
+        }, false);
       } else if (ds.kind === 'wireVertex') {
+        if (!ds.moved && Math.hypot(world.x - ds.startWorld.x, world.y - ds.startWorld.y) < 5) return;
         ds.moved = true;
         const origWire = ds.origDoc.wires.find((w) => w.id === ds.wireId);
         if (origWire) {
@@ -656,6 +739,7 @@ export function SchematicCanvas({
           onChangeDoc(next, false);
         }
       } else if (ds.kind === 'wireSegment') {
+        if (!ds.moved && Math.hypot(world.x - ds.startWorld.x, world.y - ds.startWorld.y) < 5) return;
         ds.moved = true;
         const origWire = ds.origDoc.wires.find((w) => w.id === ds.wireId);
         if (origWire) {
@@ -767,7 +851,17 @@ export function SchematicCanvas({
     const rect = canvas.getBoundingClientRect();
     const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
     const hit = hitTestSchematic(world.x, world.y, doc, compiled);
-    if (hit?.kind === 'wireVertex') {
+    if (hit?.kind === 'netLabel') {
+      const existing = doc.netLabels.find((nl) => nl.id === hit.id);
+      if (!existing) return;
+      const name = window.prompt('Rename net label:', existing.name);
+      if (name && name.trim() && name.trim() !== existing.name) {
+        onChangeDoc({
+          ...doc,
+          netLabels: doc.netLabels.map((nl) => (nl.id === hit.id ? { ...nl, name: name.trim() } : nl))
+        }, true);
+      }
+    } else if (hit?.kind === 'wireVertex') {
       const { doc: next } = pinchWireAtPoint(doc, hit.wireId, hit.vertexIdx - 1, hit.pos);
       onChangeDoc(next, true);
       onSelectIds(new Set([hit.wireId]));
@@ -827,6 +921,9 @@ export function SchematicCanvas({
           if (hit?.kind === 'component') {
             onSelectIds(new Set([hit.id]));
             setContextMenu({ sx: e.clientX, sy: e.clientY, world, compId: hit.id });
+          } else if (hit?.kind === 'netLabel') {
+            onSelectIds(new Set([hit.id]));
+            setContextMenu({ sx: e.clientX, sy: e.clientY, world, netLabelId: hit.id });
           } else if (hit?.kind === 'wire') {
             onSelectIds(new Set([hit.id]));
             setContextMenu({ sx: e.clientX, sy: e.clientY, world, wireId: hit.id, segIdx: hit.segIdx, nodeId: hit.nodeId });
@@ -884,6 +981,12 @@ export function SchematicCanvas({
             />
             <span className="mono">{formatSiValue(simRate, 's/s', 2)}</span>
           </label>
+
+          {hasSpeaker && (
+            <button type="button" className="btn" aria-pressed={speakerAudioOn} onClick={onToggleSpeakerAudio}>
+              Audio: {speakerAudioOn ? 'On' : 'Off'}
+            </button>
+          )}
 
           {interactiveComps.slice(0, 6).map((c) => {
               if (c.type === 'spst' || c.type === 'spdt' || c.type === 'logicInput') {
@@ -1091,15 +1194,48 @@ export function SchematicCanvas({
                 className="cmd-palette-item"
                 style={{ color: 'var(--color-danger)' }}
                 onClick={() => {
-                  onChangeDoc({
-                    ...doc,
-                    components: doc.components.filter((c) => c.id !== contextMenu.compId)
-                  }, true);
+                  onChangeDoc(pruneSelectionFromDoc(doc, new Set([contextMenu.compId!])), true);
                   onSelectIds(new Set());
                   setContextMenu(null);
                 }}
               >
                 <span>Delete Component</span><span className="rail-hotkey">Del</span>
+              </button>
+            </>
+          )}
+
+          {contextMenu.netLabelId && (
+            <>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                onClick={() => {
+                  const existing = doc.netLabels.find((nl) => nl.id === contextMenu.netLabelId);
+                  if (existing) {
+                    const name = window.prompt('Rename net label:', existing.name);
+                    if (name && name.trim() && name.trim() !== existing.name) {
+                      onChangeDoc({
+                        ...doc,
+                        netLabels: doc.netLabels.map((nl) => (nl.id === existing.id ? { ...nl, name: name.trim() } : nl))
+                      }, true);
+                    }
+                  }
+                  setContextMenu(null);
+                }}
+              >
+                <span>Rename Net Label</span><span className="rail-hotkey">2×Click</span>
+              </button>
+              <button
+                type="button"
+                className="cmd-palette-item"
+                style={{ color: 'var(--color-danger)' }}
+                onClick={() => {
+                  onChangeDoc(pruneSelectionFromDoc(doc, new Set([contextMenu.netLabelId!])), true);
+                  onSelectIds(new Set());
+                  setContextMenu(null);
+                }}
+              >
+                <span>Delete Net Label</span><span className="rail-hotkey">Del</span>
               </button>
             </>
           )}
@@ -1147,7 +1283,7 @@ export function SchematicCanvas({
             </>
           )}
 
-          {!contextMenu.compId && !contextMenu.wireId && (
+          {!contextMenu.compId && !contextMenu.wireId && !contextMenu.netLabelId && (
             <>
               <button
                 type="button"

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { readCanvasTheme } from '../../canvas/colors';
 import { exportWaveformCsv, triggerDownload } from '../../engine/io/exporters';
 import type { ProbeDef } from '../../engine/model/types';
-import { extractChronological, measureWaveform } from '../../engine/solver/dsoTrigger';
+import { extractValidChronological, measureWaveform } from '../../engine/solver/dsoTrigger';
 import { formatSiValue } from '../../engine/utils/si';
 import type { SimStore } from '../../store/simStore';
 
@@ -11,6 +11,7 @@ export interface LiveChartCanvasProps {
   store: SimStore;
   probes?: ProbeDef[];
   onRemoveProbe?: (channel: number) => void;
+  isVisible?: boolean;
 }
 
 type ChartLayoutMode = 'strips' | 'stack' | 'combined';
@@ -42,7 +43,9 @@ interface RollingSnapshot {
   channels: Float64Array[];
   active: boolean[];
   labels: string[];
+  units: string[];
   writePtr: number;
+  sampleCount: number;
   dt: number;
   simTime: number;
 }
@@ -150,7 +153,7 @@ function drawRollingTrace(
   ctx.stroke();
 }
 
-export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanvasProps) {
+export function LiveChartCanvas({ store, probes, onRemoveProbe, isVisible = true }: LiveChartCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -168,6 +171,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
   const [stripGears, setStripGears] = useState<StripGearAnchor[]>([]);
   const gearKeyRef = useRef('');
   const lastSummaryAtRef = useRef(0);
+  const lastGenRef = useRef(store.circuitGeneration);
   const frozenRef = useRef<RollingSnapshot | null>(null);
   const lastExportRef = useRef<{ times: Float64Array; series: Array<{ label: string; values: Float64Array }> } | null>(null);
 
@@ -175,6 +179,8 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
     simTime: 0,
     dt: 0,
     labels: ['CH1', 'CH2', 'CH3', 'CH4'],
+    units: ['V', 'V', 'V', 'V'],
+    active: [false, false, false, false],
     ranges: [10, 10, 10, 10]
   });
 
@@ -189,7 +195,9 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           channels: store.scopeChannels.map((b) => new Float64Array(b)),
           active: [...store.scopeChannelActive],
           labels: [...store.scopeChannelLabels],
+          units: [...store.scopeChannelUnits],
           writePtr: store.scopeWritePtr,
+          sampleCount: store.scopeSampleCount,
           dt: store.scopeSampleDt,
           simTime: store.simTime
         };
@@ -207,7 +215,9 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
         channels: store.scopeChannels.map((b) => new Float64Array(b)),
         active: [...store.scopeChannelActive],
         labels: [...store.scopeChannelLabels],
+        units: [...store.scopeChannelUnits],
         writePtr: store.scopeWritePtr,
+        sampleCount: store.scopeSampleCount,
         dt: store.scopeSampleDt,
         simTime: store.simTime
       };
@@ -232,7 +242,20 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
   }, []);
 
   useEffect(() => {
+    if (store.circuitGeneration !== lastGenRef.current) {
+      lastGenRef.current = store.circuitGeneration;
+      frozenRef.current = null;
+      setPaused(false);
+    }
+    if (!isVisible) return;
+
     const timer = setInterval(() => {
+      if (store.circuitGeneration !== lastGenRef.current) {
+        lastGenRef.current = store.circuitGeneration;
+        frozenRef.current = null;
+        setPaused(false);
+      }
+
       const canvas = canvasRef.current;
       if (!canvas) return;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -260,19 +283,24 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
             channels: store.scopeChannels,
             active: store.scopeChannelActive,
             labels: store.scopeChannelLabels,
+            units: store.scopeChannelUnits,
             writePtr: store.scopeWritePtr,
+            sampleCount: store.scopeSampleCount,
             dt: store.scopeSampleDt,
             simTime: store.simTime
           };
 
       const dt = Math.max(1e-12, src.dt);
-      const n = Math.max(32, Math.min(windowSamples, store.scopeSize - 8));
+      const maxWin = Math.max(32, Math.min(windowSamples, store.scopeSize - 8));
+      const n = Math.max(0, Math.min(src.sampleCount, maxWin));
       const activeChs = [0, 1, 2, 3].filter((ch) => src.active[ch] && chConfigs[ch].visible);
 
       const extracted = [0, 1, 2, 3].map((ch) =>
-        src.active[ch] ? extractChronological(src.channels[ch], store.scopeSize, src.writePtr, n, 'DC', false) : null
+        src.active[ch]
+          ? extractValidChronological(src.channels[ch], store.scopeSize, src.writePtr, src.sampleCount, maxWin, 'DC', false)
+          : null
       );
-      const statsList = extracted.map((arr) => (arr ? measureWaveform(arr, dt) : null));
+      const statsList = extracted.map((arr) => (arr && arr.length > 0 ? measureWaveform(arr, dt) : null));
       const ranges = [0, 1, 2, 3].map((ch) => {
         const cfg = chConfigs[ch];
         const st = statsList[ch];
@@ -282,7 +310,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
 
       // Cache rolling export buffer
       const times = new Float64Array(n);
-      const tStart = Math.max(0, src.simTime - (n - 1) * dt);
+      const tStart = Math.max(0, src.simTime - Math.max(0, n - 1) * dt);
       for (let i = 0; i < n; i++) times[i] = tStart + i * dt;
       lastExportRef.current = {
         times,
@@ -299,6 +327,11 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
         ctx.font = '12px var(--font-sans), sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText('No active channels. Click a wire or node with the Probe tool (P) to stream live charts.', W / 2, H / 2);
+      } else if (n === 0) {
+        ctx.fillStyle = theme.textMuted;
+        ctx.font = '12px var(--font-sans), sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Waiting for samples...', W / 2, H / 2);
       } else if (layoutMode === 'combined') {
         const sx = 8;
         const sy = 6;
@@ -320,6 +353,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
         const sharedMax = activeChs.reduce((m, ch) => Math.max(m, ranges[ch]), 0.1);
         activeChs.forEach((ch, idx) => {
           const cfg = chConfigs[ch];
+          const unit = src.units[ch] || 'V';
           const samples = extracted[ch]!;
           const env = cfg.renderMode === 'envelope' || (cfg.renderMode === 'auto' && n > plotW * 1.35);
           drawRollingTrace(ctx, samples, sx, sy, plotW, plotH, sharedMax, theme.chColors[ch], env);
@@ -327,9 +361,9 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           ctx.fillStyle = theme.chColors[ch];
           ctx.font = '700 10px var(--font-mono), monospace';
           ctx.textAlign = 'left';
-          const st = statsList[ch]!;
+          const st = statsList[ch];
           ctx.fillText(
-            `${src.labels[ch]}: ${formatSiValue(samples[n - 1] ?? 0, 'V', 2)} (Max ${formatSiValue(st.max, 'V', 2)})`,
+            `${src.labels[ch]}: ${formatSiValue(samples[samples.length - 1] ?? 0, unit, 2)}${st ? ` (Max ${formatSiValue(st.max, unit, 2)})` : ''}`,
             sx + 6,
             sy + 13 + idx * 12,
             plotW - 12
@@ -358,8 +392,9 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           const sx = stacked ? 8 : gap + idx * (slotW + gap);
           const sy = stacked ? padT + idx * (slotH + gap) : padT;
           const cfg = chConfigs[ch];
+          const unit = src.units[ch] || 'V';
           const samples = extracted[ch]!;
-          const st = statsList[ch]!;
+          const st = statsList[ch];
           const maxRange = ranges[ch];
 
           drawChartGrid(ctx, sx, sy, slotW, slotH, theme.gridLine, theme.borderStrong);
@@ -381,13 +416,15 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           drawRollingTrace(ctx, samples, sx, sy, slotW, slotH, maxRange, theme.chColors[ch], useEnv);
 
           const statParts: string[] = [];
-          if (cfg.showMax) statParts.push(`Max=${formatSiValue(st.max, 'V', slotW < 210 ? 1 : 2)}`);
-          if (cfg.showMin) statParts.push(`Min=${formatSiValue(st.min, 'V', 1)}`);
-          if (cfg.showAvg) statParts.push(`Avg=${formatSiValue(st.avg, 'V', 1)}`);
-          if (cfg.showRms) statParts.push(`RMS=${formatSiValue(st.rms, 'V', slotW < 210 ? 1 : 2)}`);
-          if (cfg.showVpp) statParts.push(`Vpp=${formatSiValue(st.vpp, 'V', 1)}`);
-          if (cfg.showFreq && st.freqHz > 0) statParts.push(`${formatSiValue(st.freqHz, 'Hz', 2)}`);
-          if (cfg.showDuty && st.dutyPct > 0) statParts.push(`Duty ${st.dutyPct.toFixed(0)}%`);
+          if (st) {
+            if (cfg.showMax) statParts.push(`Max=${formatSiValue(st.max, unit, slotW < 210 ? 1 : 2)}`);
+            if (cfg.showMin) statParts.push(`Min=${formatSiValue(st.min, unit, 1)}`);
+            if (cfg.showAvg) statParts.push(`Avg=${formatSiValue(st.avg, unit, 1)}`);
+            if (cfg.showRms) statParts.push(`RMS=${formatSiValue(st.rms, unit, slotW < 210 ? 1 : 2)}`);
+            if (cfg.showVpp) statParts.push(`${unit === 'V' ? 'Vpp' : 'P-P'}=${formatSiValue(st.vpp, unit, 1)}`);
+            if (cfg.showFreq && st.freqHz > 0) statParts.push(`${formatSiValue(st.freqHz, 'Hz', 2)}`);
+            if (cfg.showDuty && st.dutyPct > 0) statParts.push(`Duty ${st.dutyPct.toFixed(0)}%`);
+          }
 
           ctx.fillStyle = theme.isDark ? 'rgba(9, 14, 23, 0.72)' : 'rgba(248, 250, 252, 0.78)';
           ctx.fillRect(sx + 2, sy + 2, Math.max(0, slotW - 4), statParts.length > 0 ? 23 : 12);
@@ -396,7 +433,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           ctx.font = '700 10px var(--font-mono), monospace';
           ctx.textAlign = 'left';
           ctx.fillText(
-            `${src.labels[ch]} · ±${formatSiValue(maxRange, 'V', 2)}${useEnv ? ' (Env)' : ''}`,
+            `${src.labels[ch]} · ±${formatSiValue(maxRange, unit, 2)}${useEnv ? ' (Env)' : ''}`,
             sx + 5,
             sy + 12,
             Math.max(20, slotW - 10)
@@ -443,13 +480,15 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
           simTime: src.simTime,
           dt,
           labels: [0, 1, 2, 3].map((ch) => src.labels[ch] || `CH${ch + 1}`),
+          units: [0, 1, 2, 3].map((ch) => src.units[ch] || 'V'),
+          active: [0, 1, 2, 3].map((ch) => Boolean(src.active[ch])),
           ranges
         });
       }
     }, 33);
 
     return () => clearInterval(timer);
-  }, [chConfigs, layoutMode, paused, store, windowSamples]);
+  }, [chConfigs, isVisible, layoutMode, paused, store, store.circuitGeneration, windowSamples]);
 
   const popCfg = openGearCh !== null ? chConfigs[openGearCh] : null;
   const popHasProbe = openGearCh !== null && Boolean(probes?.some((p) => p.channel === openGearCh + 1));
@@ -541,7 +580,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
             <div className="field-group">
               <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>Max Range</span>
-                <span className="mono">±{formatSiValue(popCfg.autoScale ? telemetry.ranges[openGearCh] : popCfg.maxRangeV, 'V', 2)}</span>
+                <span className="mono">±{formatSiValue(popCfg.autoScale ? telemetry.ranges[openGearCh] : popCfg.maxRangeV, telemetry.units[openGearCh] || 'V', 2)}</span>
               </label>
               <input
                 type="range"
@@ -558,7 +597,7 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
               <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showMin} onClick={() => updateChannel(openGearCh, { showMin: !popCfg.showMin })}>Min</button>
               <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showAvg} onClick={() => updateChannel(openGearCh, { showAvg: !popCfg.showAvg })}>Avg</button>
               <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showRms} onClick={() => updateChannel(openGearCh, { showRms: !popCfg.showRms })}>RMS</button>
-              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showVpp} onClick={() => updateChannel(openGearCh, { showVpp: !popCfg.showVpp })}>Vpp</button>
+              <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showVpp} onClick={() => updateChannel(openGearCh, { showVpp: !popCfg.showVpp })}>{(telemetry.units[openGearCh] || 'V') === 'V' ? 'Vpp' : 'P-P'}</button>
               <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showFreq} onClick={() => updateChannel(openGearCh, { showFreq: !popCfg.showFreq })}>Freq</button>
               <button type="button" className="btn scope-tiny-btn" aria-pressed={popCfg.showDuty} onClick={() => updateChannel(openGearCh, { showDuty: !popCfg.showDuty })}>Duty</button>
             </div>
@@ -590,6 +629,36 @@ export function LiveChartCanvas({ store, probes, onRemoveProbe }: LiveChartCanva
       </div>
 
       <div className="dock-controls">
+        <div className="scope-btn-row" aria-label="Chart Channels">
+          {[0, 1, 2, 3].map((ch) => {
+            const isActive = telemetry.active[ch] || Boolean(store.scopeChannelActive[ch]);
+            const isShown = chConfigs[ch].visible;
+            const hasProbe = Boolean(probes?.some((p) => p.channel === ch + 1));
+            return (
+              <button
+                key={ch}
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={openGearCh === ch}
+                disabled={!isActive && !hasProbe}
+                title={
+                  isActive || hasProbe
+                    ? `${telemetry.labels[ch]} (${isShown ? 'Shown' : 'Hidden'}) — click for settings`
+                    : `CH${ch + 1} inactive`
+                }
+                style={{
+                  flex: 1,
+                  opacity: isActive || hasProbe ? (isShown ? 1 : 0.48) : 0.35,
+                  borderColor: openGearCh === ch ? 'var(--accent)' : undefined
+                }}
+                onClick={() => setOpenGearCh((prev) => (prev === ch ? null : ch))}
+              >
+                CH{ch + 1}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="scope-btn-row">
           <button
             type="button"

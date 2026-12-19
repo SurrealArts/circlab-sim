@@ -3,6 +3,21 @@ import type { ComponentInstance } from '../model/types';
 
 export type IntegrationMethod = 'trap' | 'be' | 'trbdf2_s1' | 'trbdf2_s2';
 
+export const TRBDF2_GAMMA = 2 - Math.SQRT2;
+
+export function effectiveDtScale(method: IntegrationMethod, dt: number): { isBe: boolean; effDt: number; scale: number } {
+  if (method === 'be') return { isBe: true, effDt: dt, scale: 1 / dt };
+  if (method === 'trbdf2_s1') {
+    const eff = TRBDF2_GAMMA * dt;
+    return { isBe: false, effDt: eff, scale: 2 / eff };
+  }
+  if (method === 'trbdf2_s2') {
+    const eff = (1 - TRBDF2_GAMMA) * dt;
+    return { isBe: true, effDt: eff, scale: 1 / eff };
+  }
+  return { isBe: false, effDt: dt, scale: 2 / dt };
+}
+
 export const VT_DEFAULT = 0.02585199; // kT/q at 300K
 export const GMIN_DEFAULT = 1e-12;
 export const KB = 1.380649e-23;
@@ -93,6 +108,7 @@ export interface StampContext {
   time: number;
   sourceScale: number;
   gmin: number;
+  isDc?: boolean;
 }
 
 export interface NonlinearStampContext extends StampContext {

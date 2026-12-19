@@ -161,6 +161,16 @@ export class AudioBridge {
     return true;
   }
 
+  async startCircuitStream(gain = 0.25): Promise<boolean> {
+    const ok = await this.ensureStarted();
+    if (!ok || !this.worklet || !this.ctx) return false;
+    this.stopFileSource();
+    this.worklet.port.postMessage({ type: 'config', mode: 'stream', gain });
+    if (this.ctx.state === 'suspended') await this.ctx.resume();
+    this.playing = true;
+    return true;
+  }
+
   pushCircuitSpeakerSamples(samples: Float32Array): void {
     if (!this.worklet || !this.playing || samples.length === 0) return;
     const copy = new Float32Array(samples);

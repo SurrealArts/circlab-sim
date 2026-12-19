@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeAutoScale,
+  computeBenchAutoSet,
   extractChronological,
+  extractValidChronological,
   findStabilizedTrigger,
   measurePhaseDeg,
   measureWaveform,
+  resampleTimeWindow,
   resampleWindow
 } from '../solver/dsoTrigger';
 
@@ -162,5 +165,94 @@ describe('dsoTrigger DSP & Trigger Stabilization', () => {
     expect(auto.windowSamples).toBeGreaterThanOrEqual(280);
     expect(auto.windowSamples).toBeLessThanOrEqual(360);
     expect(auto.vPerDivs[1]).toBe(5); // peak ~10V -> 5 V/div covers ±20V cleanly on 8-div screen
+  });
+
+  it('extractValidChronological avoids stale leading zeros when validCount < maxCount', () => {
+    const size = 64;
+    const ring = new Float64Array(size);
+    // Write only 5 samples starting at index 0
+    for (let i = 0; i < 5; i++) ring[i] = 10 + i;
+    const valid = extractValidChronological(ring, size, 5, 5, 32, 'DC', false);
+    expect(valid.length).toBe(5);
+    expect(Array.from(valid)).toEqual([10, 11, 12, 13, 14]);
+  });
+
+  it('resampleTimeWindow linearly resamples non-uniform timestamps onto a uniform grid', () => {
+    const times = new Float64Array([0, 0.2, 0.7, 1.0]);
+    const values = new Float64Array([0, 2, 7, 10]);
+    const out = resampleTimeWindow(times, values, 0, 1.0, 11);
+    expect(out.length).toBe(11);
+    for (let i = 0; i <= 10; i++) {
+      expect(out[i]).toBeCloseTo(i, 6);
+    }
+  });
+
+  it('findStabilizedTrigger respects minTrigIdx for Single-shot arming and anchorIdx for burst holdoff', () => {
+    const sig = new Float64Array(480);
+    // Pulse 1 at 55, Pulse 2 at 215, Pulse 3 at 320
+    for (let i = 55; i < 75; i++) sig[i] = 5;
+    for (let i = 215; i < 235; i++) sig[i] = 5;
+    for (let i = 320; i < 340; i++) sig[i] = 5;
+
+    // Arm strictly past first rising edge (minTrigIdx = 120)
+    const single = findStabilizedTrigger(sig, {
+      edge: 'rising',
+      level: 2.5,
+      preSamples: 40,
+      postSamples: 60,
+      holdoffSamples: 0,
+      hfReject: false,
+      minTrigIdx: 120
+    });
+    expect(single.triggered).toBe(true);
+    expect(single.exactTrigIdx).toBeGreaterThanOrEqual(318);
+    expect(single.exactTrigIdx).toBeLessThanOrEqual(321);
+
+    // With anchorIdx=55 and holdoff=200, pulse 2 (215, delta=160) is skipped and pulse 3 (320, delta=265) locks
+    const held = findStabilizedTrigger(sig, {
+      edge: 'rising',
+      level: 2.5,
+      preSamples: 40,
+      postSamples: 60,
+      holdoffSamples: 200,
+      hfReject: false,
+      anchorIdx: 55
+    });
+    expect(held.triggered).toBe(true);
+    expect(held.exactTrigIdx).toBeGreaterThanOrEqual(318);
+    expect(held.exactTrigIdx).toBeLessThanOrEqual(321);
+  });
+
+  it('computeBenchAutoSet detects AC ripple, unipolar offset, trigger source, and suggestedSimRate', () => {
+    const n = 1024;
+    const dt = 1e-5; // 100 kHz
+    // CH0: flat 3.3V DC
+    const dc = new Float64Array(n).fill(3.3);
+    // CH1: 0.4 Vpp 2 kHz ripple riding on 12 V DC -> should pick AC coupling & trigger on CH1
+    const ripple = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      ripple[i] = 12 + 0.2 * Math.sin(2 * Math.PI * 2000 * i * dt);
+    }
+    // CH2: 0..5 V unipolar square pulse at 1 kHz -> should apply vertical offset
+    const pulse = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      pulse[i] = (i % 100) < 50 ? 5 : 0;
+    }
+
+    const res = computeBenchAutoSet([dc, ripple, pulse, null], dt);
+    expect(res.channels[1].coupling).toBe('AC');
+    expect(res.channels[1].offsetDiv).toBe(0);
+    expect(res.channels[2].coupling).toBe('DC');
+    expect(res.channels[2].offsetDiv).toBeLessThan(0); // shifted downward to center 2.5V
+    expect(res.trigSrc).toBe(2); // largest periodic Vpp
+
+    // When dominant freq is 8 kHz and dt = 1e-5 (12.5 samples/cycle < 18), suggest finer simRate
+    const fast = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      fast[i] = 3 * Math.sin(2 * Math.PI * 8000 * i * dt);
+    }
+    const fastRes = computeBenchAutoSet([fast, null, null, null], dt);
+    expect(fastRes.suggestedSimRate).toBeDefined();
+    expect(fastRes.suggestedSimRate!).toBeGreaterThan(0);
   });
 });

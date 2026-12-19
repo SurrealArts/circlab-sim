@@ -8,6 +8,7 @@ import {
   type NoiseContext,
   type NoiseSource,
   type StampContext,
+  effectiveDtScale,
   nodeV
 } from './interface';
 import type { ComponentInstance } from '../model/types';
@@ -309,7 +310,7 @@ export const TransformerModel: DeviceModel = {
     const k = Math.max(-0.9999, Math.min(0.9999, resolveVal(ctx.comp, 'coupling', 0.999, ctx.params)));
     const m = k * Math.sqrt(l1 * l2);
     const [r1, r2] = ctx.extraRows;
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
     ctx.mna.stamp(r1, r1, -l1 * scale);
     ctx.mna.stamp(r1, r2, -m * scale);
     ctx.mna.stamp(r2, r1, -m * scale);
@@ -319,7 +320,7 @@ export const TransformerModel: DeviceModel = {
     const i2 = ctx.state.iPrev2 ?? 0;
     const v1 = ctx.state.vPrev;
     const v2 = ctx.state.vPrev2 ?? 0;
-    if (method === 'be') {
+    if (isBe) {
       ctx.mna.stampRhs(r1, -(l1 * i1 + m * i2) * scale);
       ctx.mna.stampRhs(r2, -(m * i1 + l2 * i2) * scale);
     } else {
@@ -394,7 +395,7 @@ export const CustomTransformerModel: DeviceModel = {
       [k * Math.sqrt(l1 * l2), l2, k * Math.sqrt(l2 * l3)],
       [k * Math.sqrt(l1 * l3), k * Math.sqrt(l2 * l3), l3]
     ];
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
     const rows = ctx.extraRows;
     const iPrev = [ctx.state.iPrev, ctx.state.iPrev2 ?? 0, ctx.state.iStage ?? 0];
     const vPrev = [ctx.state.vPrev, ctx.state.vPrev2 ?? 0, ctx.state.vStage ?? 0];
@@ -404,7 +405,7 @@ export const CustomTransformerModel: DeviceModel = {
         ctx.mna.stamp(rows[i], rows[j], -L[i][j] * scale);
         liSum += L[i][j] * iPrev[j];
       }
-      ctx.mna.stampRhs(rows[i], -liSum * scale - (method === 'be' ? 0 : vPrev[i]));
+      ctx.mna.stampRhs(rows[i], -liSum * scale - (isBe ? 0 : vPrev[i]));
     }
   },
   stampAC(ctx: AcStampContext) {
@@ -486,7 +487,7 @@ export const TappedTransformerModel: DeviceModel = {
     const m12 = k * Math.sqrt(l1 * l2Half);
     const m23 = k * l2Half;
     const [r1, r2, r3] = ctx.extraRows;
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
 
     ctx.mna.stamp(r1, r1, -l1 * scale);
     ctx.mna.stamp(r1, r2, -m12 * scale);
@@ -505,9 +506,9 @@ export const TappedTransformerModel: DeviceModel = {
     const v2 = ctx.state.vPrev2 ?? 0;
     const v3 = ctx.state.vStage ?? 0;
 
-    const rhs1 = -(l1 * i1 + m12 * i2 + m12 * i3) * scale - (method === 'be' ? 0 : v1);
-    const rhs2 = -(m12 * i1 + l2Half * i2 + m23 * i3) * scale - (method === 'be' ? 0 : v2);
-    const rhs3 = -(m12 * i1 + m23 * i2 + l2Half * i3) * scale - (method === 'be' ? 0 : v3);
+    const rhs1 = -(l1 * i1 + m12 * i2 + m12 * i3) * scale - (isBe ? 0 : v1);
+    const rhs2 = -(m12 * i1 + l2Half * i2 + m23 * i3) * scale - (isBe ? 0 : v2);
+    const rhs3 = -(m12 * i1 + m23 * i2 + l2Half * i3) * scale - (isBe ? 0 : v3);
     ctx.mna.stampRhs(r1, rhs1);
     ctx.mna.stampRhs(r2, rhs2);
     ctx.mna.stampRhs(r3, rhs3);
@@ -680,11 +681,11 @@ export const CrystalModel: DeviceModel = {
     const omega = 2 * Math.PI * freq;
     const cm = 1 / (omega * omega * lm);
     const row = ctx.extraRows[0];
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
 
     // Parallel C0
     ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], c0 * scale);
-    ctx.mna.stampCurrentSource(ctx.nodes[0], ctx.nodes[1], -c0 * scale * (ctx.state.vPrev2 ?? 0) - (method === 'be' ? 0 : ctx.state.iPrev2 ?? 0));
+    ctx.mna.stampCurrentSource(ctx.nodes[0], ctx.nodes[1], -c0 * scale * (ctx.state.vPrev2 ?? 0) - (isBe ? 0 : ctx.state.iPrev2 ?? 0));
 
     // Series Lm + Cm represented in the branch equation V = Lm*dI/dt + Vcm
     const zEq = lm * scale + 1 / (cm * scale);
@@ -692,7 +693,7 @@ export const CrystalModel: DeviceModel = {
     const vCmHist = ctx.state.vStage ?? 0;
     const iHist = ctx.state.iPrev;
     const vLHist = ctx.state.vPrev;
-    const rhs = method === 'be'
+    const rhs = isBe
       ? -lm * scale * iHist + vCmHist
       : -lm * scale * iHist - vLHist + vCmHist - (1 / (cm * scale)) * iHist;
     ctx.mna.stampRhs(row, rhs);
@@ -718,10 +719,11 @@ export const CrystalModel: DeviceModel = {
     const iMot = ctx.x[ctx.extraRows[0]];
     const vTot = nodeV(ctx.x, ctx.nodes[0]) - nodeV(ctx.x, ctx.nodes[1]);
     const vC0 = vTot;
-    const iC0 = ctx.dt > 0 ? ((2 * c0) / ctx.dt) * (vC0 - (ctx.state.vPrev2 ?? 0)) - (ctx.state.iPrev2 ?? 0) : 0;
+    const { isBe, effDt, scale } = effectiveDtScale(ctx.method, Math.max(1e-15, ctx.dt));
+    const iC0 = ctx.dt > 0 ? c0 * scale * (vC0 - (ctx.state.vPrev2 ?? 0)) - (isBe ? 0 : (ctx.state.iPrev2 ?? 0)) : 0;
     const vMot = nodeV(ctx.x, ctx.internalNodes[0]) - nodeV(ctx.x, ctx.nodes[1]);
     if (ctx.dt > 0) {
-      const vCm = (ctx.state.vStage ?? 0) + (ctx.dt / (2 * cm)) * (iMot + ctx.state.iPrev);
+      const vCm = (ctx.state.vStage ?? 0) + (isBe ? (effDt / cm) * iMot : (effDt / (2 * cm)) * (iMot + ctx.state.iPrev));
       ctx.state.vPrev = vMot - vCm;
       ctx.state.vStage = vCm;
     }

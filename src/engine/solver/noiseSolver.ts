@@ -38,7 +38,14 @@ export function runNoiseAnalysis(
   const freqs = new Float64Array(count);
   const vOnoise = new Float64Array(count);
 
-  const outGlobalNode = Math.max(0, compiled.nodeNames.indexOf(cfg.noiseOutNet));
+  let outGlobalNode = compiled.nodeNames.indexOf(cfg.noiseOutNet);
+  if (outGlobalNode <= 0) {
+    const outFallback = compiled.nodeNames.find((n) => n === 'OUT' || n === 'VOUT');
+    const probeFallback = doc.probes.find((p) => p.kind === 'voltage' && compiled.nodeNames.includes(p.targetA))?.targetA;
+    const lastFallback = compiled.nodeNames.length > 1 ? compiled.nodeNames[compiled.nodeNames.length - 1] : 'GND';
+    const picked = outFallback ?? probeFallback ?? lastFallback;
+    outGlobalNode = Math.max(0, compiled.nodeNames.indexOf(picked));
+  }
   let targetRtIdx = -1;
   let targetLocalNode = 0;
   if (outGlobalNode > 0) {

@@ -14,7 +14,7 @@ export type WorkerReq =
 
 export type WorkerRes =
   | { id: number; kind: 'ac'; result: AcResult }
-  | { id: number; kind: 'tran'; times: Float64Array; traces: Array<[string, Float64Array]> }
+  | { id: number; kind: 'tran'; times: Float64Array; traces: Array<[string, Float64Array]>; currentTraces: Array<[string, Float64Array]> }
   | { id: number; kind: 'dc'; xLabel: string; xValues: Float64Array; traces: Array<[string, Float64Array]> }
   | { id: number; kind: 'noise'; result: NoiseResult }
   | { id: number; kind: 'stepMc'; result: StepMcResult }
@@ -68,9 +68,14 @@ self.onmessage = (ev: MessageEvent<WorkerReq>) => {
     if (req.kind === 'tran') {
       const res: TranResult = runTranAnalysis(req.doc, req.cfg, req.traceNets, () => latestId !== req.id);
       const traces: Array<[string, Float64Array]> = Array.from(res.traces.entries());
-      const transfers: Transferable[] = [res.times.buffer, ...traces.map(([, a]) => a.buffer)];
+      const currentTraces: Array<[string, Float64Array]> = Array.from(res.componentCurrentTraces.entries());
+      const transfers: Transferable[] = [
+        res.times.buffer,
+        ...traces.map(([, a]) => a.buffer),
+        ...currentTraces.map(([, a]) => a.buffer)
+      ];
       (self as unknown as { postMessage: (msg: WorkerRes, tr?: Transferable[]) => void }).postMessage(
-        { id: req.id, kind: 'tran', times: res.times, traces },
+        { id: req.id, kind: 'tran', times: res.times, traces, currentTraces },
         transfers
       );
       return;

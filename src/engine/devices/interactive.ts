@@ -7,6 +7,7 @@ import {
   type NonlinearStampContext,
   type StampContext,
   VT_DEFAULT,
+  effectiveDtScale,
   nodeV,
   pnjlim,
   safeExp
@@ -190,9 +191,10 @@ export const RelayModel: DeviceModel = {
   stampTransient(ctx: StampContext, method: IntegrationMethod, dt: number) {
     const l = Math.max(1e-4, resolveVal(ctx.comp, 'lCoil', 50e-3, ctx.params));
     const row = ctx.extraRows[0];
-    const rEq = method === 'be' ? l / dt : (2 * l) / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
+    const rEq = l * scale;
     ctx.mna.stamp(row, row, -rEq);
-    ctx.mna.stampRhs(row, method === 'be' ? -rEq * ctx.state.iPrev : -rEq * ctx.state.iPrev - ctx.state.vPrev);
+    ctx.mna.stampRhs(row, isBe ? -rEq * ctx.state.iPrev : -rEq * ctx.state.iPrev - ctx.state.vPrev);
   },
   updateHistory(ctx: HistoryUpdateContext) {
     const iCoil = ctx.x[ctx.extraRows[0]];

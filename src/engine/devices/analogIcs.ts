@@ -8,11 +8,12 @@ import {
   type NoiseSource,
   type NonlinearStampContext,
   type StampContext,
+  effectiveDtScale,
   nodeV
 } from './interface';
 import type { ComponentInstance } from '../model/types';
 
-const OPAMP_PRESETS: Record<string, { aol: number; gbw: number; slewRate: number; rIn: number; rOut: number; en: number }> = {
+export const OPAMP_PRESETS: Record<string, { aol: number; gbw: number; slewRate: number; rIn: number; rOut: number; en: number }> = {
   Ideal: { aol: 1e7, gbw: 1e9, slewRate: 1e9, rIn: 1e12, rOut: 1e-3, en: 0 },
   LM741: { aol: 2e5, gbw: 1e6, slewRate: 0.5e6, rIn: 2e6, rOut: 75, en: 20e-9 },
   LM358: { aol: 1e5, gbw: 1e6, slewRate: 0.3e6, rIn: 2e6, rOut: 50, en: 40e-9 },
@@ -76,8 +77,9 @@ export const OpAmpModel: DeviceModel = {
     const p = getOpAmpParams(ctx.comp, ctx.params);
     if (p.ideal || dt <= 0 || ctx.internalNodes.length === 0) return;
     const nPole = ctx.internalNodes[0];
-    const geq = method === 'be' ? C_POLE / dt : (2 * C_POLE) / dt;
-    const ieq = method === 'be' ? -geq * ctx.state.vPrev : -geq * ctx.state.vPrev - ctx.state.iPrev;
+    const { isBe, scale } = effectiveDtScale(method, dt);
+    const geq = C_POLE * scale;
+    const ieq = isBe ? -geq * ctx.state.vPrev : -geq * ctx.state.vPrev - ctx.state.iPrev;
     ctx.mna.stampConductance(nPole, 0, geq);
     ctx.mna.stampCurrentSource(nPole, 0, ieq);
   },
@@ -164,9 +166,10 @@ export const OpAmpModel: DeviceModel = {
     const nPole = ctx.internalNodes[0];
     const vPole = nodeV(ctx.x, nPole);
     if (ctx.dt > 0) {
-      const iCap = ctx.method === 'be'
-        ? (C_POLE / ctx.dt) * (vPole - ctx.state.vPrev)
-        : ((2 * C_POLE) / ctx.dt) * (vPole - ctx.state.vPrev) - ctx.state.iPrev;
+      const { isBe, scale } = effectiveDtScale(ctx.method, ctx.dt);
+      const iCap = isBe
+        ? C_POLE * scale * (vPole - ctx.state.vPrev)
+        : C_POLE * scale * (vPole - ctx.state.vPrev) - ctx.state.iPrev;
       ctx.state.vPrev = vPole;
       ctx.state.iPrev = iCap;
     }

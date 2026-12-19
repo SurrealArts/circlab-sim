@@ -10,6 +10,7 @@ import {
   Q_E,
   type StampContext,
   VT_DEFAULT,
+  effectiveDtScale,
   fetlim,
   nodeV,
   pnjlim,
@@ -17,7 +18,7 @@ import {
 } from './interface';
 import type { ComponentInstance } from '../model/types';
 
-const DIODE_PRESETS: Record<string, { is: number; n: number; rs: number; bv: number; ibv: number; cjo: number }> = {
+export const DIODE_PRESETS: Record<string, { is: number; n: number; rs: number; bv: number; ibv: number; cjo: number }> = {
   '1N4148': { is: 2.52e-9, n: 1.752, rs: 0.568, bv: 75, ibv: 1e-4, cjo: 4e-12 },
   '1N4007': { is: 7.02e-9, n: 1.8, rs: 0.04, bv: 1000, ibv: 1e-4, cjo: 15e-12 },
   '1N5819': { is: 3.2e-5, n: 1.08, rs: 0.05, bv: 40, ibv: 5e-4, cjo: 110e-12 },
@@ -26,7 +27,7 @@ const DIODE_PRESETS: Record<string, { is: number; n: number; rs: number; bv: num
   '1N4742A (12V)': { is: 1e-12, n: 1.5, rs: 3.0, bv: 12.0, ibv: 5e-3, cjo: 25e-12 }
 };
 
-const BJT_PRESETS: Record<string, { bf: number; br: number; is: number; vaf: number; cje: number; cjc: number }> = {
+export const BJT_PRESETS: Record<string, { bf: number; br: number; is: number; vaf: number; cje: number; cjc: number }> = {
   '2N2222': { bf: 200, br: 3, is: 1.434e-14, vaf: 74, cje: 22e-12, cjc: 8e-12 },
   '2N3904': { bf: 300, br: 4, is: 6.734e-15, vaf: 74, cje: 4.5e-12, cjc: 3.6e-12 },
   'BC547': { bf: 290, br: 5, is: 1.8e-14, vaf: 80, cje: 10e-12, cjc: 4.5e-12 },
@@ -35,7 +36,7 @@ const BJT_PRESETS: Record<string, { bf: number; br: number; is: number; vaf: num
   'BC557': { bf: 220, br: 4, is: 1.5e-14, vaf: 50, cje: 10e-12, cjc: 5e-12 }
 };
 
-const MOS_PRESETS: Record<string, { vth: number; kp: number; lambda: number; cgs: number; cgd: number }> = {
+export const MOS_PRESETS: Record<string, { vth: number; kp: number; lambda: number; cgs: number; cgd: number }> = {
   '2N7000': { vth: 2.1, kp: 0.35, lambda: 0.02, cgs: 50e-12, cgd: 15e-12 },
   'IRF540N': { vth: 3.2, kp: 18.0, lambda: 0.015, cgs: 1700e-12, cgd: 250e-12 },
   'BS250': { vth: -2.2, kp: 0.25, lambda: 0.02, cgs: 50e-12, cgd: 15e-12 },
@@ -82,8 +83,9 @@ export const DiodeModel: DeviceModel = {
   stampTransient(ctx: StampContext, method: IntegrationMethod, dt: number) {
     const dp = getDiodeParams(ctx.comp, ctx.params);
     if (dp.cjo <= 0 || dt <= 0) return;
-    const geq = method === 'be' ? dp.cjo / dt : (2 * dp.cjo) / dt;
-    const ieq = method === 'be' ? -geq * ctx.state.vPrev : -geq * ctx.state.vPrev - ctx.state.iPrev;
+    const { isBe, scale } = effectiveDtScale(method, dt);
+    const geq = dp.cjo * scale;
+    const ieq = isBe ? -geq * ctx.state.vPrev : -geq * ctx.state.vPrev - ctx.state.iPrev;
     ctx.mna.stampConductance(ctx.nodes[0], ctx.nodes[1], geq);
     ctx.mna.stampCurrentSource(ctx.nodes[0], ctx.nodes[1], ieq);
   },
@@ -148,9 +150,10 @@ export const DiodeModel: DeviceModel = {
     const iCond = ctx.state.vJunc2 * vTot + (ctx.state.vStage ?? 0);
     let iCap = 0;
     if (ctx.dt > 0 && dp.cjo > 0) {
-      iCap = ctx.method === 'be'
-        ? (dp.cjo / ctx.dt) * (vTot - ctx.state.vPrev)
-        : ((2 * dp.cjo) / ctx.dt) * (vTot - ctx.state.vPrev) - ctx.state.iPrev;
+      const { isBe, scale } = effectiveDtScale(ctx.method, ctx.dt);
+      iCap = isBe
+        ? dp.cjo * scale * (vTot - ctx.state.vPrev)
+        : dp.cjo * scale * (vTot - ctx.state.vPrev) - ctx.state.iPrev;
       ctx.state.vPrev = vTot;
       ctx.state.iPrev = iCap;
     }
@@ -224,17 +227,17 @@ export const BjtModel: DeviceModel = {
     const nB = ctx.nodes[0];
     const nC = isPnp ? ctx.nodes[2] : ctx.nodes[1];
     const nE = isPnp ? ctx.nodes[1] : ctx.nodes[2];
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
 
     if (bp.cje > 0) {
       const g = bp.cje * scale;
       ctx.mna.stampConductance(nB, nE, g);
-      ctx.mna.stampCurrentSource(nB, nE, -g * ctx.state.vPrev - (method === 'be' ? 0 : ctx.state.iPrev));
+      ctx.mna.stampCurrentSource(nB, nE, -g * ctx.state.vPrev - (isBe ? 0 : ctx.state.iPrev));
     }
     if (bp.cjc > 0) {
       const g = bp.cjc * scale;
       ctx.mna.stampConductance(nB, nC, g);
-      ctx.mna.stampCurrentSource(nB, nC, -g * (ctx.state.vPrev2 ?? 0) - (method === 'be' ? 0 : ctx.state.iPrev2 ?? 0));
+      ctx.mna.stampCurrentSource(nB, nC, -g * (ctx.state.vPrev2 ?? 0) - (isBe ? 0 : ctx.state.iPrev2 ?? 0));
     }
   },
   stampNonlinear(ctx: NonlinearStampContext): boolean {
@@ -352,14 +355,15 @@ export const BjtModel: DeviceModel = {
     ctx.state.powerW = Math.abs(vbe * e.ib + (vbe - vbc) * e.ic);
 
     if (ctx.dt > 0) {
+      const { isBe, scale } = effectiveDtScale(ctx.method, ctx.dt);
       const vBE_raw = nodeV(ctx.x, nB) - nodeV(ctx.x, nE);
       const vBC_raw = nodeV(ctx.x, nB) - nodeV(ctx.x, nC);
       if (bp.cje > 0) {
-        ctx.state.iPrev = ctx.method === 'be' ? (bp.cje / ctx.dt) * (vBE_raw - ctx.state.vPrev) : ((2 * bp.cje) / ctx.dt) * (vBE_raw - ctx.state.vPrev) - ctx.state.iPrev;
+        ctx.state.iPrev = isBe ? bp.cje * scale * (vBE_raw - ctx.state.vPrev) : bp.cje * scale * (vBE_raw - ctx.state.vPrev) - ctx.state.iPrev;
         ctx.state.vPrev = vBE_raw;
       }
       if (bp.cjc > 0) {
-        ctx.state.iPrev2 = ctx.method === 'be' ? (bp.cjc / ctx.dt) * (vBC_raw - (ctx.state.vPrev2 ?? 0)) : ((2 * bp.cjc) / ctx.dt) * (vBC_raw - (ctx.state.vPrev2 ?? 0)) - (ctx.state.iPrev2 ?? 0);
+        ctx.state.iPrev2 = isBe ? bp.cjc * scale * (vBC_raw - (ctx.state.vPrev2 ?? 0)) : bp.cjc * scale * (vBC_raw - (ctx.state.vPrev2 ?? 0)) - (ctx.state.iPrev2 ?? 0);
         ctx.state.vPrev2 = vBC_raw;
       }
     }
@@ -411,16 +415,16 @@ export const MosfetModel: DeviceModel = {
     const nG = ctx.nodes[0];
     const nD = isPmos ? ctx.nodes[2] : ctx.nodes[1];
     const nS = isPmos ? ctx.nodes[1] : ctx.nodes[2];
-    const scale = method === 'be' ? 1 / dt : 2 / dt;
+    const { isBe, scale } = effectiveDtScale(method, dt);
     if (mp.cgs > 0) {
       const g = mp.cgs * scale;
       ctx.mna.stampConductance(nG, nS, g);
-      ctx.mna.stampCurrentSource(nG, nS, -g * ctx.state.vPrev - (method === 'be' ? 0 : ctx.state.iPrev));
+      ctx.mna.stampCurrentSource(nG, nS, -g * ctx.state.vPrev - (isBe ? 0 : ctx.state.iPrev));
     }
     if (mp.cgd > 0) {
       const g = mp.cgd * scale;
       ctx.mna.stampConductance(nG, nD, g);
-      ctx.mna.stampCurrentSource(nG, nD, -g * (ctx.state.vPrev2 ?? 0) - (method === 'be' ? 0 : ctx.state.iPrev2 ?? 0));
+      ctx.mna.stampCurrentSource(nG, nD, -g * (ctx.state.vPrev2 ?? 0) - (isBe ? 0 : ctx.state.iPrev2 ?? 0));
     }
   },
   stampNonlinear(ctx: NonlinearStampContext): boolean {
@@ -503,14 +507,15 @@ export const MosfetModel: DeviceModel = {
     }
     ctx.state.powerW = Math.abs(ctx.state.vJunc2 * m.id);
     if (ctx.dt > 0) {
+      const { isBe, scale } = effectiveDtScale(ctx.method, ctx.dt);
       const vgs = nodeV(ctx.x, nG) - nodeV(ctx.x, nS);
       const vgd = nodeV(ctx.x, nG) - nodeV(ctx.x, nD);
       if (mp.cgs > 0) {
-        ctx.state.iPrev = ctx.method === 'be' ? (mp.cgs / ctx.dt) * (vgs - ctx.state.vPrev) : ((2 * mp.cgs) / ctx.dt) * (vgs - ctx.state.vPrev) - ctx.state.iPrev;
+        ctx.state.iPrev = isBe ? mp.cgs * scale * (vgs - ctx.state.vPrev) : mp.cgs * scale * (vgs - ctx.state.vPrev) - ctx.state.iPrev;
         ctx.state.vPrev = vgs;
       }
       if (mp.cgd > 0) {
-        ctx.state.iPrev2 = ctx.method === 'be' ? (mp.cgd / ctx.dt) * (vgd - (ctx.state.vPrev2 ?? 0)) : ((2 * mp.cgd) / ctx.dt) * (vgd - (ctx.state.vPrev2 ?? 0)) - (ctx.state.iPrev2 ?? 0);
+        ctx.state.iPrev2 = isBe ? mp.cgd * scale * (vgd - (ctx.state.vPrev2 ?? 0)) : mp.cgd * scale * (vgd - (ctx.state.vPrev2 ?? 0)) - (ctx.state.iPrev2 ?? 0);
         ctx.state.vPrev2 = vgd;
       }
     }

@@ -104,7 +104,8 @@ export function FilterStudio({ workerClient, onDropToCanvas }: FilterStudioProps
     for (const c of doc.components) {
       if (c.type === 'opamp') {
         c.params.gbw = gbw;
-        c.params.openLoopGain = gbw > 1e11 ? 1e7 : 100000;
+        c.params.aol = gbw > 1e11 ? 1e7 : 100000;
+        c.params.ideal = gbw > 1e11 ? 1 : 0;
       }
     }
     doc.title = `${family.toUpperCase()} ${response.toUpperCase()} O${model.order} @ ${formatSiValue(fcHz, 'Hz')}`;

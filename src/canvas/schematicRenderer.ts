@@ -152,6 +152,13 @@ export function renderActiveLayer(
   ctx.scale(vp.zoom, vp.zoom);
 
   // 1. Draw Wires with voltage coloring
+  let maxAbsV = 0;
+  for (let i = 0; i < store.nodeVoltages.length; i++) {
+    const av = Math.abs(store.nodeVoltages[i]);
+    if (Number.isFinite(av) && av > maxAbsV) maxAbsV = av;
+  }
+  const colorRangeV = maxAbsV > 6 ? maxAbsV : maxAbsV > 0.05 && maxAbsV < 1.5 ? Math.max(0.25, maxAbsV * 1.1) : 5;
+
   const wireSegs = compiled?.wireSegments ?? [];
   let segCursor = 0;
 
@@ -170,7 +177,7 @@ export function renderActiveLayer(
         : opts.hoveredNodeId === nid
           ? theme.accent
           : opts.showVoltages
-            ? voltageToColor(v, 5, theme.isDark, opts.colorblindSafe)
+            ? voltageToColor(v, colorRangeV, theme.isDark, opts.colorblindSafe)
             : theme.textPrimary;
       ctx.lineWidth = isSel ? 3.2 : 2.2;
       ctx.beginPath();
@@ -304,14 +311,15 @@ export function renderActiveLayer(
 
   for (const chip of layout.netChips) {
     const chCol = chip.probeChannel ? theme.chColors[chip.probeChannel - 1] : null;
-    const strokeCol = chCol ?? (chip.isGlobalPower ? theme.warn : theme.accent);
+    const isNlSelected = doc.netLabels.some((nl) => nl.id === chip.id) && opts.selectedIds.has(chip.id);
+    const strokeCol = isNlSelected ? theme.accent : (chCol ?? (chip.isGlobalPower ? theme.warn : theme.accent));
 
     if (chip.needsLeader) {
       const targetX = Math.max(chip.x, Math.min(chip.anchorX, chip.x + chip.w));
       const targetY = Math.max(chip.y, Math.min(chip.anchorY, chip.y + chip.h));
       ctx.save();
       ctx.strokeStyle = strokeCol;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = isNlSelected ? 1.8 : 1;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
       ctx.moveTo(chip.anchorX, chip.anchorY);
@@ -322,14 +330,22 @@ export function renderActiveLayer(
 
     ctx.fillStyle = strokeCol;
     ctx.beginPath();
-    ctx.arc(chip.anchorX, chip.anchorY, 2.5, 0, Math.PI * 2);
+    ctx.arc(chip.anchorX, chip.anchorY, isNlSelected ? 3.5 : 2.5, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.fillStyle = theme.surface;
     ctx.strokeStyle = strokeCol;
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = isNlSelected ? 2.2 : 1.2;
     ctx.fillRect(chip.x, chip.y, chip.w, chip.h);
     ctx.strokeRect(chip.x, chip.y, chip.w, chip.h);
+    if (isNlSelected) {
+      ctx.save();
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.strokeRect(chip.x - 3, chip.y - 3, chip.w + 6, chip.h + 6);
+      ctx.restore();
+    }
 
     if (chip.probeChannel && chCol) {
       ctx.fillStyle = chCol;
@@ -431,6 +447,7 @@ function drawDotsAlongSegment(
 
 export type SchematicHit =
   | { kind: 'component'; id: string }
+  | { kind: 'netLabel'; id: string }
   | { kind: 'wireVertex'; wireId: string; vertexIdx: number; pos: Point }
   | { kind: 'wire'; id: string; nodeId: number; segIdx: number }
   | { kind: 'pin'; compId: string; pinId: string; pos: Point };
@@ -447,6 +464,22 @@ export function hitTestSchematic(
       const vp = wire.points[i];
       if (Math.hypot(wx - vp.x, wy - vp.y) <= 9) {
         return { kind: 'wireVertex', wireId: wire.id, vertexIdx: i, pos: vp };
+      }
+    }
+  }
+  // Check net labels (anchor dot radius or rendered chip rect)
+  for (let i = doc.netLabels.length - 1; i >= 0; i--) {
+    const nl = doc.netLabels[i];
+    if (Math.hypot(wx - nl.x, wy - nl.y) <= 14) {
+      return { kind: 'netLabel', id: nl.id };
+    }
+  }
+  if (cachedLayout && cachedLayout.doc === doc) {
+    for (let i = cachedLayout.layout.netChips.length - 1; i >= 0; i--) {
+      const chip = cachedLayout.layout.netChips[i];
+      if (wx >= chip.x && wx <= chip.x + chip.w && wy >= chip.y && wy <= chip.y + chip.h) {
+        const nl = doc.netLabels.find((l) => l.id === chip.id);
+        if (nl) return { kind: 'netLabel', id: nl.id };
       }
     }
   }

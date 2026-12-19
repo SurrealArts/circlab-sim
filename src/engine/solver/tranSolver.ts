@@ -4,11 +4,80 @@ import type { AnalysisConfig, CircuitDocument } from '../model/types';
 import { DEFAULT_ANALYSIS_CONFIG } from '../model/types';
 import { parseSiValue } from '../utils/si';
 import { buildIslandRuntimes, type IslandRuntime } from './circuitBuilder';
+import { runOpAnalysis } from './opSolver';
 
 export interface TranResult {
   times: Float64Array;
   traces: Map<string, Float64Array>;
   componentCurrentTraces: Map<string, Float64Array>;
+}
+
+interface SlotSnapshot {
+  vPrev: number;
+  iPrev: number;
+  vPrev2?: number;
+  iPrev2?: number;
+  vStage?: number;
+  iStage?: number;
+  vJunc1: number;
+  vJunc2: number;
+  latch: number;
+  latch2: number;
+  prevClk: number;
+  prevClk2: number;
+  counter: number;
+  pin0: number;
+}
+
+interface RuntimeSnapshot {
+  xPrev: Float64Array;
+  slots: SlotSnapshot[];
+}
+
+function snapshotRuntimes(runtimes: IslandRuntime[]): RuntimeSnapshot[] {
+  return runtimes.map((rt) => ({
+    xPrev: new Float64Array(rt.xPrev),
+    slots: rt.slots.map((s) => ({
+      vPrev: s.state.vPrev,
+      iPrev: s.state.iPrev,
+      vPrev2: s.state.vPrev2,
+      iPrev2: s.state.iPrev2,
+      vStage: s.state.vStage,
+      iStage: s.state.iStage,
+      vJunc1: s.state.vJunc1,
+      vJunc2: s.state.vJunc2,
+      latch: s.state.latch,
+      latch2: s.state.latch2,
+      prevClk: s.state.prevClk,
+      prevClk2: s.state.prevClk2,
+      counter: s.state.counter,
+      pin0: s.state.pinCurrents[0] ?? 0
+    }))
+  }));
+}
+
+function restoreRuntimes(runtimes: IslandRuntime[], snaps: RuntimeSnapshot[]): void {
+  runtimes.forEach((rt, ri) => {
+    const rs = snaps[ri];
+    rt.xPrev.set(rs.xPrev);
+    rt.slots.forEach((s, si) => {
+      const ss = rs.slots[si];
+      s.state.vPrev = ss.vPrev;
+      s.state.iPrev = ss.iPrev;
+      s.state.vPrev2 = ss.vPrev2;
+      s.state.iPrev2 = ss.iPrev2;
+      s.state.vStage = ss.vStage;
+      s.state.iStage = ss.iStage;
+      s.state.vJunc1 = ss.vJunc1;
+      s.state.vJunc2 = ss.vJunc2;
+      s.state.latch = ss.latch;
+      s.state.latch2 = ss.latch2;
+      s.state.prevClk = ss.prevClk;
+      s.state.prevClk2 = ss.prevClk2;
+      s.state.counter = ss.counter;
+      if (s.state.pinCurrents.length > 0) s.state.pinCurrents[0] = ss.pin0;
+    });
+  });
 }
 
 function solveRtStep(
@@ -113,13 +182,35 @@ export function runTranAnalysis(
 ): TranResult {
   const cfg: AnalysisConfig = { ...DEFAULT_ANALYSIS_CONFIG, ...doc.analysis, ...cfgOverride };
   const compiled = compileTopology(doc);
-  const runtimes = buildIslandRuntimes(compiled, doc);
   const params = doc.params ?? {};
 
-  for (const rt of runtimes) {
-    for (const slot of rt.slots) {
-      if (slot.comp.type === 'capacitor' || slot.comp.type === 'polCapacitor') {
-        slot.state.vPrev = parseSiValue(slot.comp.params.initialV, params) ?? 0;
+  const hasExplicitIc = compiled.flatDoc.components.some(
+    (c) =>
+      ((c.type === 'capacitor' || c.type === 'polCapacitor') && c.params.initialV !== undefined) ||
+      (c.type === 'inductor' && c.params.initialI !== undefined)
+  );
+
+  let runtimes: IslandRuntime[];
+  let initialNodeVoltages: Map<string, number> | null = null;
+  let initialCompCurrents: Map<string, number> | null = null;
+
+  if (!cfg.tranUic && !hasExplicitIc) {
+    const op = runOpAnalysis(compiled, doc);
+    runtimes = op.runtimes;
+    initialNodeVoltages = op.nodeVoltagesByName;
+    initialCompCurrents = new Map<string, number>();
+    for (const c of compiled.flatDoc.components) {
+      initialCompCurrents.set(c.refDes, op.componentCurrents.get(c.id) ?? 0);
+    }
+  } else {
+    runtimes = buildIslandRuntimes(compiled, doc);
+    for (const rt of runtimes) {
+      for (const slot of rt.slots) {
+        if (slot.comp.type === 'capacitor' || slot.comp.type === 'polCapacitor') {
+          slot.state.vPrev = parseSiValue(slot.comp.params.initialV, params) ?? 0;
+        } else if (slot.comp.type === 'inductor') {
+          slot.state.iPrev = parseSiValue(slot.comp.params.initialI, params) ?? 0;
+        }
       }
     }
   }
@@ -135,9 +226,11 @@ export function runTranAnalysis(
     : compiled.nodeNames.filter((n) => n !== 'GND').slice(0, 6);
 
   const timesList: number[] = [0];
-  const traceLists = new Map<string, number[]>(targetNets.map((n) => [n, [0]]));
+  const traceLists = new Map<string, number[]>(
+    targetNets.map((n) => [n, [initialNodeVoltages?.get(n) ?? 0]])
+  );
   const compILists = new Map<string, number[]>(
-    compiled.flatDoc.components.slice(0, 12).map((c) => [c.refDes, [0]])
+    compiled.flatDoc.components.slice(0, 12).map((c) => [c.refDes, [initialCompCurrents?.get(c.refDes) ?? 0]])
   );
 
   let t = 0;
@@ -149,6 +242,7 @@ export function runTranAnalysis(
     const stepDt = Math.min(dt, tStop - t);
     const tMid = t + gamma * stepDt;
     const tNext = t + stepDt;
+    const stepSnap = snapshotRuntimes(runtimes);
 
     let allOk = true;
     for (const rt of runtimes) {
@@ -206,6 +300,7 @@ export function runTranAnalysis(
     }
 
     if (!allOk && dt > minDt * 2) {
+      restoreRuntimes(runtimes, stepSnap);
       dt = Math.max(minDt, dt * 0.5);
       continue;
     }

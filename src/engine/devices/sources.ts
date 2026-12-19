@@ -143,24 +143,13 @@ export const AcSourceModel: DeviceModel = {
   isDynamic: () => false,
   stampLinear(ctx: StampContext) {
     const rOut = Math.max(0, resolveVal(ctx.comp, 'rOut', 0, ctx.params));
-    const v = evalAcWaveform(ctx.comp, ctx.time, ctx.params) * ctx.sourceScale;
+    const v = (ctx.isDc ? resolveVal(ctx.comp, 'dcOffset', 0, ctx.params) : evalAcWaveform(ctx.comp, ctx.time, ctx.params)) * ctx.sourceScale;
     if (rOut > 0 && ctx.internalNodes.length > 0) {
       const nInt = ctx.internalNodes[0];
       ctx.mna.stampVoltageSource(nInt, ctx.nodes[1], ctx.extraRows[0], v);
       ctx.mna.stampConductance(ctx.nodes[0], nInt, 1 / rOut);
     } else {
       ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], v);
-    }
-  },
-  stampDc(ctx: StampContext) {
-    const rOut = Math.max(0, resolveVal(ctx.comp, 'rOut', 0, ctx.params));
-    const offset = resolveVal(ctx.comp, 'dcOffset', 0, ctx.params) * ctx.sourceScale;
-    if (rOut > 0 && ctx.internalNodes.length > 0) {
-      const nInt = ctx.internalNodes[0];
-      ctx.mna.stampVoltageSource(nInt, ctx.nodes[1], ctx.extraRows[0], offset);
-      ctx.mna.stampConductance(ctx.nodes[0], nInt, 1 / rOut);
-    } else {
-      ctx.mna.stampVoltageSource(ctx.nodes[0], ctx.nodes[1], ctx.extraRows[0], offset);
     }
   },
   stampAC(ctx: AcStampContext) {
@@ -289,15 +278,9 @@ export const RfPortModel: DeviceModel = {
     const portNum = Math.round(resolveVal(ctx.comp, 'portNum', 1, ctx.params));
     const amp = portNum === 1 ? resolveVal(ctx.comp, 'amplitude', 1, ctx.params) * ctx.sourceScale : 0;
     const freq = Math.max(1, resolveVal(ctx.comp, 'freq', 14.2e6, ctx.params));
-    const v = portNum === 1 ? amp * Math.sin(2 * Math.PI * freq * ctx.time) : 0;
+    const v = ctx.isDc ? 0 : (portNum === 1 ? amp * Math.sin(2 * Math.PI * freq * ctx.time) : 0);
     const nInt = ctx.internalNodes[0];
     ctx.mna.stampVoltageSource(nInt, ctx.nodes[1], ctx.extraRows[0], v);
-    ctx.mna.stampConductance(ctx.nodes[0], nInt, 1 / z0);
-  },
-  stampDc(ctx: StampContext) {
-    const z0 = Math.max(1, resolveVal(ctx.comp, 'z0', 50, ctx.params));
-    const nInt = ctx.internalNodes[0];
-    ctx.mna.stampVoltageSource(nInt, ctx.nodes[1], ctx.extraRows[0], 0);
     ctx.mna.stampConductance(ctx.nodes[0], nInt, 1 / z0);
   },
   stampAC(ctx: AcStampContext) {

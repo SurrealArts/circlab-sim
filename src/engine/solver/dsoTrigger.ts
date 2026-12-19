@@ -1,3 +1,6 @@
+import type { CircuitDocument } from '../model/types';
+import { parseSiValue } from '../utils/si';
+
 export type TriggerEdge = 'rising' | 'falling' | 'either';
 export type TriggerSweepMode = 'auto' | 'normal' | 'single';
 export type CouplingMode = 'DC' | 'AC' | 'GND';
@@ -23,6 +26,10 @@ export interface TriggerSearchOptions {
   postSamples: number;
   holdoffSamples: number;
   hfReject: boolean;
+  /** Minimum fractional index eligible to trigger (used to arm Single shot strictly on future edges). */
+  minTrigIdx?: number;
+  /** Optional causal anchor index from the previous accepted trigger crossing for stable burst holdoff. */
+  anchorIdx?: number;
 }
 
 export interface TriggerSearchResult {
@@ -41,8 +48,36 @@ export interface AutoScaleResult {
   vPerDivs: [number, number, number, number];
 }
 
+export interface BenchAutoSetChannel {
+  vPerDiv: number;
+  offsetDiv: number;
+  coupling: CouplingMode;
+}
+
+export interface BenchAutoSetResult {
+  trigSrc: number;
+  trigLevelV: number;
+  windowSamples: number;
+  suggestedSimRate?: number;
+  dominantFreqHz: number;
+  channels: [BenchAutoSetChannel, BenchAutoSetChannel, BenchAutoSetChannel, BenchAutoSetChannel];
+}
+
 export const VDIV_STEPS = [
   0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000
+];
+
+export const TIMEBASE_STEPS = [
+  1e-9, 2e-9, 5e-9,
+  1e-8, 2e-8, 5e-8,
+  1e-7, 2e-7, 5e-7,
+  1e-6, 2e-6, 5e-6,
+  1e-5, 2e-5, 5e-5,
+  1e-4, 2e-4, 5e-4,
+  1e-3, 2e-3, 5e-3,
+  1e-2, 2e-2, 5e-2,
+  1e-1, 2e-1, 5e-1,
+  1, 2, 5, 10
 ];
 
 /** Rounds a target peak-to-peak span up to the nearest 1-2-5 V/div bench step. */
@@ -52,6 +87,15 @@ export function niceVPerDiv(peakSpan: number): number {
     if (step >= target * 0.92) return step;
   }
   return 20000;
+}
+
+/** Rounds a target total window span (across 10 horizontal divisions) to the nearest 1-2-5 s/div step. */
+export function niceTimePerDiv(targetSpanS: number): number {
+  const targetPerDiv = Math.max(1e-9, targetSpanS / 10);
+  for (const step of TIMEBASE_STEPS) {
+    if (step >= targetPerDiv * 0.92) return step;
+  }
+  return 10;
 }
 
 /**
@@ -84,6 +128,77 @@ export function extractChronological(
     for (let i = 0; i < n; i++) {
       out[i] = (out[i] - dcOffset) * sign;
     }
+  }
+  return out;
+}
+
+/** Pulls up to `min(validCount, maxCount, size)` valid chronological samples without stale leading zeros. */
+export function extractValidChronological(
+  buf: Float64Array,
+  size: number,
+  writePtr: number,
+  validCount: number,
+  maxCount: number,
+  coupling: CouplingMode = 'DC',
+  invert = false
+): Float64Array {
+  const n = Math.max(0, Math.min(size, Math.floor(validCount), Math.floor(maxCount)));
+  return extractChronological(buf, size, writePtr, n, coupling, invert);
+}
+
+/** Pulls matching chronological timestamps for valid samples in a circular buffer. */
+export function extractTimestampsChronological(
+  timesBuf: Float64Array,
+  size: number,
+  writePtr: number,
+  validCount: number,
+  maxCount: number
+): Float64Array {
+  const n = Math.max(0, Math.min(size, Math.floor(validCount), Math.floor(maxCount)));
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const idx = (((writePtr - n + i) % size) + size) % size;
+    out[i] = timesBuf[idx] ?? 0;
+  }
+  return out;
+}
+
+/** Resamples monotonic timestamped samples onto a uniform `outLen`-point grid `[tStart, tEnd]`. */
+export function resampleTimeWindow(
+  times: Float64Array,
+  values: Float64Array,
+  tStart: number,
+  tEnd: number,
+  outLen: number
+): Float64Array {
+  const nOut = Math.max(0, Math.floor(outLen));
+  const out = new Float64Array(nOut);
+  const len = Math.min(times.length, values.length);
+  if (len === 0 || nOut === 0) return out;
+  if (len === 1 || tEnd <= tStart) {
+    out.fill(values[len - 1] ?? 0);
+    return out;
+  }
+
+  let src = 0;
+  const dtOut = (tEnd - tStart) / Math.max(1, nOut - 1);
+  for (let k = 0; k < nOut; k++) {
+    const t = tStart + k * dtOut;
+    if (t <= times[0]) {
+      out[k] = values[0];
+      continue;
+    }
+    if (t >= times[len - 1]) {
+      out[k] = values[len - 1];
+      continue;
+    }
+    while (src + 1 < len && times[src + 1] < t) src++;
+    const t0 = times[src];
+    const t1 = times[Math.min(len - 1, src + 1)];
+    const v0 = values[src];
+    const v1 = values[Math.min(len - 1, src + 1)];
+    const frac = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
+    out[k] = v0 + (v1 - v0) * Math.max(0, Math.min(1, frac));
   }
   return out;
 }
@@ -142,15 +257,19 @@ export function findStabilizedTrigger(
   const hyst = Math.max(1e-5, span * 0.04);
   const level = opts.level;
   const holdoff = Math.max(0, opts.holdoffSamples);
+  const minTrig = Math.max(opts.preSamples, opts.minTrigIdx ?? 0);
   const wantRise = opts.edge === 'rising' || opts.edge === 'either';
   const wantFall = opts.edge === 'falling' || opts.edge === 'either';
 
-  let armedLow = trigSig[0] <= level - hyst;
-  let armedHigh = trigSig[0] >= level + hyst;
-  let lastAccepted = -Infinity;
+  const useAnchor = opts.anchorIdx !== undefined && opts.anchorIdx >= 0 && opts.anchorIdx < n && holdoff > 0;
+  const scanStart = useAnchor ? Math.max(1, Math.floor(opts.anchorIdx!)) : 1;
+
+  let armedLow = trigSig[scanStart - 1] <= level - hyst;
+  let armedHigh = trigSig[scanStart - 1] >= level + hyst;
+  let lastAccepted = useAnchor ? opts.anchorIdx! : -Infinity;
   let bestValidExact = -1;
 
-  for (let i = 1; i < n; i++) {
+  for (let i = scanStart; i < n; i++) {
     const prev = trigSig[i - 1];
     const cur = trigSig[i];
     let firedExact = -1;
@@ -167,13 +286,18 @@ export function findStabilizedTrigger(
 
     if (firedExact >= 0 && firedExact - lastAccepted >= holdoff) {
       lastAccepted = firedExact;
-      if (firedExact >= opts.preSamples && firedExact <= n - 1 - opts.postSamples) {
+      if (firedExact >= minTrig && firedExact <= n - 1 - opts.postSamples) {
         bestValidExact = firedExact;
       }
     }
 
     if (cur <= level - hyst) armedLow = true;
     if (cur >= level + hyst) armedHigh = true;
+  }
+
+  // If causal anchor yielded no valid crossing in window, fall back cleanly to full scan
+  if (bestValidExact < 0 && useAnchor) {
+    return findStabilizedTrigger(trigRaw, { ...opts, anchorIdx: undefined });
   }
 
   if (bestValidExact >= 0) {
@@ -437,4 +561,132 @@ export function computeAutoScale(
     : 512;
 
   return { trigSrc, trigLevelV, windowSamples, vPerDivs };
+}
+
+function extractHintFreqHz(doc?: CircuitDocument): number {
+  if (!doc) return 0;
+  let best = 0;
+  const params = doc.params ?? {};
+  for (const c of doc.components) {
+    if (c.type === 'acSource' || c.type === 'clock' || c.type === 'rfPort') {
+      const f = parseSiValue(c.params.freq, params) ?? 0;
+      if (f > 0 && (best === 0 || f < best)) best = f;
+    } else if (c.type === 'amSource' || c.type === 'fmSource') {
+      const fm = parseSiValue(c.params.modFreq, params) ?? 0;
+      const fc = parseSiValue(c.params.carrierFreq, params) ?? 0;
+      const f = fm > 0 ? fm : fc;
+      if (f > 0 && (best === 0 || f < best)) best = f;
+    } else if (c.type === 'sweepSource') {
+      const f0 = parseSiValue(c.params.fStart, params) ?? 0;
+      if (f0 > 0 && (best === 0 || f0 < best)) best = f0;
+    }
+  }
+  return best;
+}
+
+/**
+ * Bench Oscilloscope AutoSet (Keysight/Tektronix/Rigol style):
+ * - Selects the strongest periodic active channel for trigger lock.
+ * - Detects small AC ripples riding on DC bias and automatically recommends AC coupling.
+ * - Centers unipolar signals with vertical offset so the full 8-division height is used.
+ * - Computes a suggested simulation rate when the current `dt` aliases or cannot frame ~2.2–3.2 cycles.
+ */
+export function computeBenchAutoSet(
+  channelArrays: Array<Float64Array | null>,
+  dt: number,
+  doc?: CircuitDocument
+): BenchAutoSetResult {
+  const safeDt = Math.max(1e-12, dt);
+  const channels: [BenchAutoSetChannel, BenchAutoSetChannel, BenchAutoSetChannel, BenchAutoSetChannel] = [
+    { vPerDiv: 2, offsetDiv: 0, coupling: 'DC' },
+    { vPerDiv: 2, offsetDiv: 0, coupling: 'DC' },
+    { vPerDiv: 2, offsetDiv: 0, coupling: 'DC' },
+    { vPerDiv: 2, offsetDiv: 0, coupling: 'DC' }
+  ];
+
+  let trigSrc = -1;
+  let bestScore = -1;
+  let bestMeasuredFreq = 0;
+  let trigLevelV = 0;
+  const statsList: Array<DsoChannelStats | null> = [null, null, null, null];
+
+  for (let ch = 0; ch < 4; ch++) {
+    const arr = channelArrays[ch];
+    if (!arr || arr.length === 0) continue;
+    if (trigSrc < 0) trigSrc = ch;
+    const st = measureWaveform(arr, safeDt);
+    statsList[ch] = st;
+
+    const absAvg = Math.abs(st.avg);
+    const isSmallRippleOnDc =
+      st.vpp > 1e-3 && absAvg > 1.5 * st.vpp && st.vpp < 0.4 * absAvg;
+    const isUnipolar =
+      !isSmallRippleOnDc && st.vpp > 1e-3 && st.min >= -0.08 * st.vpp && st.max > 0;
+
+    if (isSmallRippleOnDc) {
+      channels[ch] = {
+        coupling: 'AC',
+        offsetDiv: 0,
+        vPerDiv: niceVPerDiv(st.vpp * 1.45)
+      };
+    } else if (isUnipolar) {
+      const vDiv = niceVPerDiv(st.vpp * 1.45);
+      const midV = (st.min + st.max) * 0.5;
+      const rawOffset = -Math.round((midV / vDiv) * 5) / 5;
+      channels[ch] = {
+        coupling: 'DC',
+        vPerDiv: vDiv,
+        offsetDiv: Math.max(-3, Math.min(3, rawOffset))
+      };
+    } else {
+      const peak = Math.max(Math.abs(st.max), Math.abs(st.min), st.vpp * 0.5, 0.01);
+      channels[ch] = {
+        coupling: 'DC',
+        offsetDiv: 0,
+        vPerDiv: niceVPerDiv(peak * 2.1)
+      };
+    }
+
+    const periodicBonus = st.freqHz > 0 ? 10 : 1;
+    const score = st.vpp * periodicBonus;
+    if (score > bestScore) {
+      bestScore = score;
+      trigSrc = ch;
+      bestMeasuredFreq = st.freqHz;
+      trigLevelV = isSmallRippleOnDc ? 0 : Number(((st.max + st.min) * 0.5).toPrecision(3));
+    }
+  }
+
+  if (trigSrc < 0) trigSrc = 0;
+  const hintFreqHz = extractHintFreqHz(doc);
+  const dominantFreqHz = bestMeasuredFreq > 0 ? bestMeasuredFreq : hintFreqHz;
+
+  let suggestedSimRate: number | undefined;
+  let effectiveDt = safeDt;
+  if (dominantFreqHz > 0) {
+    const samplesPerCycle = 1 / (dominantFreqHz * safeDt);
+    const fitsCycles = 2048 * safeDt >= 2.2 / dominantFreqHz;
+    if (samplesPerCycle < 18 || !fitsCycles || samplesPerCycle > 1500) {
+      const targetDt = Math.max(1e-9, Math.min(1e-2, 1 / (dominantFreqHz * 80)));
+      const rawRate = Math.max(1e-6, Math.min(10, targetDt * 24 * 60));
+      // Only suggest if meaningfully different (>15%)
+      if (Math.abs(targetDt - safeDt) / safeDt > 0.15) {
+        suggestedSimRate = Number(rawRate.toPrecision(3));
+        effectiveDt = targetDt;
+      }
+    }
+  }
+
+  const windowSamples = dominantFreqHz > 0
+    ? Math.max(96, Math.min(2048, Math.round((3.2 / dominantFreqHz) / effectiveDt)))
+    : 512;
+
+  return {
+    trigSrc,
+    trigLevelV,
+    windowSamples,
+    suggestedSimRate,
+    dominantFreqHz,
+    channels
+  };
 }

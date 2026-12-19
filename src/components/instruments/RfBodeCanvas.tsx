@@ -21,12 +21,20 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [stageCountRender, setStageCountRender] = useState(0);
-  void stageCountRender;
+  const [resizeTick, setResizeTick] = useState(0);
   useEffect(() => {
     const obs = new MutationObserver(() => setStageCountRender((n) => n + 1));
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
     return () => obs.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ro = new ResizeObserver(() => setResizeTick((n) => n + 1));
+    ro.observe(canvas);
+    return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
@@ -72,7 +80,7 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
     } else {
       drawBode(ctx, w, h, acResult, hoverIdx, theme);
     }
-  }, [view, acResult, noiseResult, hoverIdx, showAdmittance, sParamMask]);
+  }, [view, acResult, noiseResult, hoverIdx, showAdmittance, sParamMask, stageCountRender, resizeTick]);
 
   const handleMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -80,7 +88,8 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
     const len = view === 'noise' ? (noiseResult?.freqs.length ?? 0) : (acResult?.freqs.length ?? 0);
     if (len < 2) return;
     const rect = canvas.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - 44) / Math.max(1, rect.width - 60)));
+    const padR = view === 'bode' ? 42 : 14;
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - 44) / Math.max(1, rect.width - 44 - padR)));
     setHoverIdx(Math.round(frac * (len - 1)));
   };
 
@@ -149,7 +158,18 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
         {acResult && view !== 'noise' && (
           <div className="mono" style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 3 }}>
             <div>f: <strong>{formatSiValue(fCur, 'Hz', 4)}</strong></div>
-            <div>|H|: {(acResult.magDb[idx] ?? 0).toFixed(2)} dB · ∠ {(acResult.phaseDeg[idx] ?? 0).toFixed(1)}°</div>
+            {view === 'sparam' && acResult.rf2Port ? (
+              <>
+                {sParamMask.s11 && <div>S11: {(20 * Math.log10(Math.max(1e-6, Math.hypot(acResult.rf2Port.s11Re[idx], acResult.rf2Port.s11Im[idx])))).toFixed(2)} dB</div>}
+                {sParamMask.s21 && <div>S21: {(20 * Math.log10(Math.max(1e-6, Math.hypot(acResult.rf2Port.s21Re[idx], acResult.rf2Port.s21Im[idx])))).toFixed(2)} dB</div>}
+                {sParamMask.s12 && <div>S12: {(20 * Math.log10(Math.max(1e-6, Math.hypot(acResult.rf2Port.s12Re[idx], acResult.rf2Port.s12Im[idx])))).toFixed(2)} dB</div>}
+                {sParamMask.s22 && <div>S22: {(20 * Math.log10(Math.max(1e-6, Math.hypot(acResult.rf2Port.s22Re[idx], acResult.rf2Port.s22Im[idx])))).toFixed(2)} dB</div>}
+              </>
+            ) : view === 'sparam' && acResult.rf1Port ? (
+              <div>S11: {(-rl).toFixed(2)} dB · RL: {rl.toFixed(1)} dB</div>
+            ) : (
+              <div>|H|: {(acResult.magDb[idx] ?? 0).toFixed(2)} dB · ∠ {(acResult.phaseDeg[idx] ?? 0).toFixed(1)}°</div>
+            )}
             {acResult.metrics.f3dBHz && <div>-3dB BW: {formatSiValue(acResult.metrics.f3dBHz, 'Hz', 3)}</div>}
             {acResult.metrics.phaseMarginDeg !== null && <div>PM: {acResult.metrics.phaseMarginDeg.toFixed(1)}°</div>}
             {acResult.rf1Port && (
@@ -189,7 +209,7 @@ function drawEmpty(ctx: CanvasRenderingContext2D, w: number, h: number, theme: R
 
 function drawBode(ctx: CanvasRenderingContext2D, w: number, h: number, ac: AcResult, hoverIdx: number, theme: ReturnType<typeof readCanvasTheme>) {
   const padL = 46;
-  const padR = 16;
+  const padR = 42;
   const padT = 14;
   const padB = 22;
   const pw = w - padL - padR;
@@ -252,11 +272,32 @@ function drawBode(ctx: CanvasRenderingContext2D, w: number, h: number, ac: AcRes
   ctx.lineTo(cx, h - padB);
   ctx.stroke();
 
+  // Left magnitude labels
   ctx.fillStyle = theme.textSecondary;
   ctx.font = '500 10px monospace';
   ctx.textAlign = 'right';
   ctx.fillText(`${maxDb} dB`, padL - 4, padT + 8);
   ctx.fillText(`${minDb} dB`, padL - 4, h - padB);
+
+  // Right phase ticks
+  ctx.textAlign = 'left';
+  ctx.fillStyle = theme.chColors[0];
+  for (const deg of [180, 0, -180]) {
+    const y = padT + ((180 - deg) / 450) * ph;
+    ctx.fillText(`${deg > 0 ? '+' : ''}${deg}°`, w - padR + 4, y + 3);
+  }
+
+  // Legend
+  ctx.font = '600 10px monospace';
+  ctx.textAlign = 'right';
+  ctx.fillStyle = theme.chColors[1];
+  ctx.fillText('— |H| (dB)', w - padR - 74, padT + 10);
+  ctx.fillStyle = theme.chColors[0];
+  ctx.fillText('--- Phase (°)', w - padR - 4, padT + 10);
+
+  // X frequency labels
+  ctx.fillStyle = theme.textSecondary;
+  ctx.font = '500 10px monospace';
   ctx.textAlign = 'center';
   ctx.fillText(formatSiValue(ac.freqs[0], 'Hz', 2), padL, h - 6);
   ctx.fillText(formatSiValue(ac.freqs[ac.freqs.length - 1], 'Hz', 2), w - padR - 18, h - 6);
@@ -387,16 +428,18 @@ function drawSParamPlot(
   }
   ctx.stroke();
 
+  const legendItems: Array<[string, string]> = [];
   if (ac.rf2Port) {
     const s = ac.rf2Port;
-    const series: Array<[boolean, Float64Array, Float64Array, string]> = [
-      [mask.s11, s.s11Re, s.s11Im, theme.chColors[0]],
-      [mask.s21, s.s21Re, s.s21Im, theme.chColors[1]],
-      [mask.s12, s.s12Re, s.s12Im, theme.chColors[2]],
-      [mask.s22, s.s22Re, s.s22Im, theme.chColors[3]]
+    const series: Array<[boolean, string, Float64Array, Float64Array, string]> = [
+      [mask.s11, 'S11', s.s11Re, s.s11Im, theme.chColors[0]],
+      [mask.s21, 'S21', s.s21Re, s.s21Im, theme.chColors[1]],
+      [mask.s12, 'S12', s.s12Re, s.s12Im, theme.chColors[2]],
+      [mask.s22, 'S22', s.s22Re, s.s22Im, theme.chColors[3]]
     ];
-    for (const [on, rr, ii, col] of series) {
+    for (const [on, lbl, rr, ii, col] of series) {
       if (!on) continue;
+      legendItems.push([lbl, col]);
       ctx.strokeStyle = col;
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -411,6 +454,7 @@ function drawSParamPlot(
     }
   } else if (ac.rf1Port) {
     const p = ac.rf1Port;
+    legendItems.push(['S11', theme.chColors[0]]);
     ctx.strokeStyle = theme.chColors[0];
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -427,6 +471,24 @@ function drawSParamPlot(
     return;
   }
 
+  // Cursor
+  const ci = Math.min(hoverIdx, ac.freqs.length - 1);
+  const cx = padL + ((Math.log10(ac.freqs[ci]) - fMin) / fSpan) * pw;
+  ctx.strokeStyle = theme.accent;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(cx, padT);
+  ctx.lineTo(cx, h - padB);
+  ctx.stroke();
+
+  // Legend
+  ctx.font = '600 10px monospace';
+  ctx.textAlign = 'left';
+  legendItems.forEach(([lbl, col], i) => {
+    ctx.fillStyle = col;
+    ctx.fillText(`— ${lbl}`, padL + 8 + i * 48, padT + 10);
+  });
+
   ctx.fillStyle = theme.textSecondary;
   ctx.font = '500 10px monospace';
   ctx.textAlign = 'right';
@@ -435,7 +497,6 @@ function drawSParamPlot(
   ctx.textAlign = 'center';
   ctx.fillText(formatSiValue(ac.freqs[0], 'Hz', 2), padL, h - 6);
   ctx.fillText(formatSiValue(ac.freqs[ac.freqs.length - 1], 'Hz', 2), w - padR - 18, h - 6);
-  void hoverIdx;
 }
 
 function drawNyquist(ctx: CanvasRenderingContext2D, w: number, h: number, ac: AcResult, theme: ReturnType<typeof readCanvasTheme>) {

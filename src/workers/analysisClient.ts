@@ -7,6 +7,7 @@ import type { WorkerReq, WorkerRes } from './analysis.worker';
 export interface TranWorkerOutput {
   times: Float64Array;
   series: Array<{ label: string; values: Float64Array }>;
+  currentSeries?: Array<{ label: string; values: Float64Array }>;
 }
 
 export interface DcWorkerOutput {
@@ -51,7 +52,11 @@ export class AnalysisClient {
   async runTran(doc: CircuitDocument, cfg?: Partial<AnalysisConfig>, traceNets?: string[]): Promise<TranWorkerOutput | null> {
     const res = await this.call({ id: 0, kind: 'tran', doc, cfg, traceNets });
     return res.kind === 'tran'
-      ? { times: res.times, series: res.traces.map(([label, values]) => ({ label, values })) }
+      ? {
+          times: res.times,
+          series: res.traces.map(([label, values]) => ({ label, values })),
+          currentSeries: res.currentTraces.map(([label, values]) => ({ label, values }))
+        }
       : null;
   }
 

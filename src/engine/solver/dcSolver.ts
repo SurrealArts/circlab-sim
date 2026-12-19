@@ -30,6 +30,12 @@ export function runDcSweep(
     ? traceNets
     : probeCompiled.nodeNames.filter((n) => n !== 'GND').slice(0, 6);
 
+  const sweepableTypes = new Set(['dcVoltage', 'battery', 'benchPsu', 'acSource', 'currentSource']);
+  const explicitMatch = doc.components.find((c) => c.refDes === cfg.dcSourceId || c.id === cfg.dcSourceId);
+  const resolvedSource = explicitMatch ?? doc.components.find((c) => sweepableTypes.has(c.type));
+  const effectiveSourceRef = resolvedSource?.refDes ?? cfg.dcSourceId;
+  const effectiveSourceId = resolvedSource?.id ?? cfg.dcSourceId;
+
   const run1D = (baseDoc: CircuitDocument): Map<string, Float64Array> => {
     const out = new Map<string, Float64Array>();
     for (const n of nets) out.set(n, new Float64Array(xVals.length));
@@ -41,8 +47,8 @@ export function runDcSweep(
       const workDoc: CircuitDocument = {
         ...baseDoc,
         components: baseDoc.components.map((c) =>
-          c.refDes === cfg.dcSourceId || c.id === cfg.dcSourceId
-            ? { ...c, params: { ...c.params, voltage: xVals[i], current: xVals[i] } }
+          c.refDes === effectiveSourceRef || c.id === effectiveSourceId
+            ? { ...c, params: { ...c.params, voltage: xVals[i], current: xVals[i], dcOffset: xVals[i] } }
             : c
         )
       };
@@ -82,7 +88,7 @@ export function runDcSweep(
   }
 
   return {
-    xLabel: cfg.dcSourceId,
+    xLabel: effectiveSourceRef,
     xValues: Float64Array.from(xVals),
     traces,
     curves2D

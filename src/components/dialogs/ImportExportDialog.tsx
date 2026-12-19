@@ -185,6 +185,42 @@ export function ImportExportDialog({
             <button
               type="button"
               className="btn"
+              onClick={() => {
+                const svgText = exportSchematicSvg(doc);
+                const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const img = new Image();
+                img.onload = () => {
+                  const scale = 2;
+                  const c = document.createElement('canvas');
+                  c.width = Math.max(200, Math.round((img.naturalWidth || 800) * scale));
+                  c.height = Math.max(150, Math.round((img.naturalHeight || 600) * scale));
+                  const ctx = c.getContext('2d');
+                  if (ctx) {
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, c.width, c.height);
+                    ctx.drawImage(img, 0, 0, c.width, c.height);
+                    c.toBlob((pngBlob) => {
+                      if (!pngBlob) return;
+                      const pngUrl = URL.createObjectURL(pngBlob);
+                      const a = document.createElement('a');
+                      a.href = pngUrl;
+                      a.download = `${slug}.png`;
+                      a.click();
+                      setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+                    }, 'image/png');
+                  }
+                  URL.revokeObjectURL(url);
+                };
+                img.onerror = () => URL.revokeObjectURL(url);
+                img.src = url;
+              }}
+            >
+              Download Schematic PNG (.png)
+            </button>
+            <button
+              type="button"
+              className="btn"
               disabled={!acResult || (!acResult.rf1Port && !acResult.rf2Port)}
               onClick={() => {
                 if (acResult) triggerDownload(`${slug}.${acResult.rf2Port ? 's2p' : 's1p'}`, exportTouchstoneS2P(acResult));

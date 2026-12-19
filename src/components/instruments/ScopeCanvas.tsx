@@ -2,14 +2,16 @@ import { Crosshair, Download, Image as ImageIcon, Pause, Play } from 'lucide-rea
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { readCanvasTheme } from '../../canvas/colors';
 import { exportWaveformCsv, triggerDownload } from '../../engine/io/exporters';
-import type { ProbeDef } from '../../engine/model/types';
+import type { CircuitDocument, ProbeDef } from '../../engine/model/types';
 import {
-  computeAutoScale,
-  extractChronological,
+  computeBenchAutoSet,
+  extractTimestampsChronological,
+  extractValidChronological,
   findStabilizedTrigger,
   measurePhaseDeg,
   measureWaveform,
   niceVPerDiv,
+  resampleTimeWindow,
   resampleWindow,
   type CouplingMode,
   type DsoChannelStats,
@@ -22,15 +24,19 @@ import type { SimStore } from '../../store/simStore';
 import type { TranWorkerOutput } from '../../workers/analysisClient';
 
 export interface ScopeCanvasProps {
+  doc?: CircuitDocument;
   store: SimStore;
   externalTran?: TranWorkerOutput | null;
   probes?: ProbeDef[];
   onRemoveProbe?: (channel: number) => void;
+  onSimRateChange?: (rate: number) => void;
+  isVisible?: boolean;
 }
 
 type DsoViewMode = 'main' | 'splitFft' | 'lanes' | 'xy';
 type DsoMathMode = 'off' | 'diff' | 'add' | 'mul' | 'ddt';
 type BenchSubTab = 'trig' | 'ch' | 'horiz';
+type DragTarget = 'trigLevel' | 'delay' | 'cursor1' | 'cursor2' | null;
 
 interface DsoChannelConfig {
   enabled: boolean;
@@ -45,9 +51,12 @@ interface CapturedFrame {
   samples: Float64Array[];
   active: boolean[];
   labels: string[];
+  units: string[];
   dt: number;
   trigStatus: "TRIG'D" | 'AUTO' | 'WAIT' | 'STOP';
   trigRange: [number, number];
+  isExternalTran?: boolean;
+  windowLen: number;
 }
 
 const MIN_LOG_V = Math.log10(0.01);
@@ -141,7 +150,19 @@ function drawGroundMarker(
   ctx.restore();
 }
 
-export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: ScopeCanvasProps) {
+function formatAxisUnit(val: number, unit: string, suffix: string, sig = 2): string {
+  return formatSiValue(val, `${unit}${suffix}`, sig);
+}
+
+export function ScopeCanvas({
+  doc,
+  store,
+  externalTran,
+  probes,
+  onRemoveProbe,
+  onSimRateChange,
+  isVisible = true
+}: ScopeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const persistCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -151,7 +172,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
   const [trigEdge, setTrigEdge] = useState<TriggerEdge>('rising');
   const [trigSrc, setTrigSrc] = useState<number>(0);
   const [trigLevelV, setTrigLevelV] = useState<number>(0);
-  const [holdoffPct, setHoldoffPct] = useState<number>(15);
+  const [holdoffPct, setHoldoffPct] = useState<number>(5);
   const [hfReject, setHfReject] = useState<boolean>(false);
 
   const [selectedCh, setSelectedCh] = useState<number>(0);
@@ -163,14 +184,27 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
   ]);
 
   const [windowSamples, setWindowSamples] = useState<number>(512);
-  const [delayDiv, setDelayDiv] = useState<number>(0); // -3..+3 divisions from center (0 => T at 20% or center)
+  const [delayDiv, setDelayDiv] = useState<number>(0); // -4..+4 div relative to center (0 => T▼ at 50%)
   const [viewMode, setViewMode] = useState<DsoViewMode>('main');
   const [mathMode, setMathMode] = useState<DsoMathMode>('off');
   const [persist, setPersist] = useState<boolean>(false);
+  const [showCursors, setShowCursors] = useState<boolean>(false);
+  const [showSpiceTran, setShowSpiceTran] = useState<boolean>(true);
 
   const [cursor1, setCursor1] = useState(0.25);
   const [cursor2, setCursor2] = useState(0.75);
-  const dragCursorRef = useRef<1 | 2 | null>(null);
+  const dragTargetRef = useRef<DragTarget>(null);
+  const dragMetaRef = useRef<{ trigY: number; trigX: number; trigMidY: number; trigPxPerV: number; plotW: number; plotH: number; padL: number; padT: number }>({
+    trigY: 120,
+    trigX: 200,
+    trigMidY: 120,
+    trigPxPerV: 10,
+    plotW: 400,
+    plotH: 200,
+    padL: 22,
+    padT: 22
+  });
+  const trigSliderDragRangeRef = useRef<number | null>(null);
 
   const lastValidFrameRef = useRef<CapturedFrame | null>(null);
   const lastRenderedFrameRef = useRef<CapturedFrame | null>(null);
@@ -178,12 +212,18 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
   const lastExportRef = useRef<{ times: Float64Array; series: Array<{ label: string; values: Float64Array }> } | null>(null);
   const trigStatsRangeRef = useRef<[number, number]>([-5, 5]);
   const persistSigRef = useRef('');
+  const lastGenRef = useRef<number>(store.circuitGeneration);
+  const pendingAutoSetGenRef = useRef<number | null>(store.circuitGeneration);
+  const autoSetTimerRef = useRef<number | null>(null);
+  const singleArmTotalRef = useRef<number | null>(null);
+  const lastTrigTimeRef = useRef<number | null>(null);
 
   const [summary, setSummary] = useState({
     dt: store.scopeSampleDt,
     trigStatus: 'AUTO' as CapturedFrame['trigStatus'],
     activeFlags: [false, false, false, false],
     labels: ['CH1', 'CH2', 'CH3', 'CH4'],
+    units: ['V', 'V', 'V', 'V'],
     vDivs: [2, 2, 2, 2],
     trigMinV: -5,
     trigMaxV: 5,
@@ -197,36 +237,99 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
     setChConfigs((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
   }, []);
 
+  const runAutoSet = useCallback((allowRateChange: boolean) => {
+    const valid = store.scopeSampleCount;
+    if (valid < 4 && !doc) return;
+    const n = Math.min(store.scopeSize, Math.max(4, valid));
+    const times = valid >= 4 ? extractTimestampsChronological(store.scopeTimes, store.scopeSize, store.scopeWritePtr, valid, n) : new Float64Array(0);
+    let dt = Math.max(1e-12, store.scopeSampleDt);
+    if (times.length >= 2 && times[times.length - 1] > times[0]) {
+      dt = Math.max(1e-12, (times[times.length - 1] - times[0]) / (times.length - 1));
+    }
+
+    // Measure DC-coupled raw arrays so computeBenchAutoSet can decide AC vs DC coupling
+    const arrays = [0, 1, 2, 3].map((ch) =>
+      store.scopeChannelActive[ch] && valid >= 4
+        ? extractValidChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, valid, n, 'DC', chConfigs[ch].invert)
+        : null
+    );
+    const res = computeBenchAutoSet(arrays, dt, doc);
+
+    setRunning(true);
+    setSweepMode('auto');
+    setTrigEdge('rising');
+    setDelayDiv(0);
+    setHoldoffPct(5);
+    setHfReject(false);
+    setTrigSrc(res.trigSrc);
+    setTrigLevelV(res.trigLevelV);
+    setWindowSamples(res.windowSamples);
+    singleArmTotalRef.current = null;
+    lastTrigTimeRef.current = null;
+
+    setChConfigs((prev) =>
+      prev.map((cfg, ch) => {
+        if (!store.scopeChannelActive[ch]) return cfg;
+        const c = res.channels[ch];
+        return {
+          ...cfg,
+          enabled: true,
+          autoScale: false,
+          vPerDiv: c.vPerDiv,
+          offsetDiv: c.offsetDiv,
+          coupling: c.coupling
+        };
+      })
+    );
+
+    if (allowRateChange && res.suggestedSimRate !== undefined && onSimRateChange) {
+      onSimRateChange(res.suggestedSimRate);
+      if (autoSetTimerRef.current !== null) window.clearTimeout(autoSetTimerRef.current);
+      autoSetTimerRef.current = window.setTimeout(() => {
+        autoSetTimerRef.current = null;
+        // Refine vertical/trigger/window once fresh samples arrive, without altering simRate again
+        const v2 = store.scopeSampleCount;
+        if (v2 < 8) return;
+        const n2 = Math.min(store.scopeSize, v2);
+        const t2 = extractTimestampsChronological(store.scopeTimes, store.scopeSize, store.scopeWritePtr, v2, n2);
+        const dt2 = t2.length >= 2 && t2[t2.length - 1] > t2[0]
+          ? Math.max(1e-12, (t2[t2.length - 1] - t2[0]) / (t2.length - 1))
+          : Math.max(1e-12, store.scopeSampleDt);
+        const arr2 = [0, 1, 2, 3].map((ch) =>
+          store.scopeChannelActive[ch]
+            ? extractValidChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, v2, n2, 'DC', chConfigs[ch].invert)
+            : null
+        );
+        const r2 = computeBenchAutoSet(arr2, dt2, undefined);
+        setTrigSrc(r2.trigSrc);
+        setTrigLevelV(r2.trigLevelV);
+        setWindowSamples(r2.windowSamples);
+        setChConfigs((prev) =>
+          prev.map((cfg, ch) => {
+            if (!store.scopeChannelActive[ch]) return cfg;
+            const c = r2.channels[ch];
+            return { ...cfg, enabled: true, autoScale: false, vPerDiv: c.vPerDiv, offsetDiv: c.offsetDiv, coupling: c.coupling };
+          })
+        );
+      }, 280);
+    }
+  }, [chConfigs, doc, onSimRateChange, store]);
+
+  const handleAutoSet = useCallback(() => {
+    runAutoSet(true);
+  }, [runAutoSet]);
+
   const handleSingleShot = useCallback(() => {
+    singleArmTotalRef.current = store.scopeTotalSamples;
+    lastTrigTimeRef.current = null;
     setSweepMode('single');
     setRunning(true);
-  }, []);
+  }, [store]);
 
   const handleSet50Pct = useCallback(() => {
     const [vMin, vMax] = trigStatsRangeRef.current;
     setTrigLevelV(Number(((vMin + vMax) * 0.5).toPrecision(3)));
   }, []);
-
-  const handleAutoScale = useCallback(() => {
-    const n = Math.min(2048, store.scopeSize - 8);
-    const arrays = [0, 1, 2, 3].map((ch) =>
-      store.scopeChannelActive[ch]
-        ? extractChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, n, chConfigs[ch].coupling, chConfigs[ch].invert)
-        : null
-    );
-    const res = computeAutoScale(arrays, Math.max(1e-12, store.scopeSampleDt));
-    setTrigSrc(res.trigSrc);
-    setTrigLevelV(Number(res.trigLevelV.toPrecision(3)));
-    setWindowSamples(res.windowSamples);
-    setDelayDiv(0);
-    setChConfigs((prev) =>
-      prev.map((cfg, ch) =>
-        store.scopeChannelActive[ch]
-          ? { ...cfg, enabled: true, autoScale: false, vPerDiv: res.vPerDivs[ch], offsetDiv: 0 }
-          : cfg
-      )
-    );
-  }, [chConfigs, store]);
 
   const handleExportCsv = useCallback(() => {
     const snap = lastExportRef.current;
@@ -245,14 +348,49 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (autoSetTimerRef.current !== null) window.clearTimeout(autoSetTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!persist) {
       persistCanvasRef.current = null;
       persistSigRef.current = '';
     }
   }, [persist]);
 
+  // Reset stale captures on circuit load/reset and queue one-shot AutoSet
+  useEffect(() => {
+    if (externalTran && externalTran.series.length > 0) {
+      setShowSpiceTran(true);
+    }
+  }, [externalTran]);
+
   useEffect(() => {
     const timer = setInterval(() => {
+      // Detect circuit generation changes even when hidden
+      if (store.circuitGeneration !== lastGenRef.current) {
+        lastGenRef.current = store.circuitGeneration;
+        lastValidFrameRef.current = null;
+        lastRenderedFrameRef.current = null;
+        lastTrigTimeRef.current = null;
+        singleArmTotalRef.current = null;
+        persistCanvasRef.current = null;
+        persistSigRef.current = '';
+        pendingAutoSetGenRef.current = store.circuitGeneration;
+        setRunning(true);
+        setSweepMode('auto');
+      }
+
+      if (!isVisible) return;
+
+      // Auto-run one-shot AutoSet after new circuit settles with enough samples
+      if (pendingAutoSetGenRef.current === store.circuitGeneration && store.scopeSampleCount >= 96) {
+        pendingAutoSetGenRef.current = null;
+        runAutoSet(true);
+      }
+
       const canvas = canvasRef.current;
       if (!canvas) return;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -281,123 +419,223 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
       const plotW = Math.max(40, W - padL - padR);
       const plotH = Math.max(40, H - padT - padB);
 
-      // External SPICE transient analysis mode
-      if (externalTran && externalTran.series.length > 0 && viewMode === 'main') {
-        const len = externalTran.times.length;
-        drawKeysightGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(padL + 1, padT + 1, plotW - 2, plotH - 2);
-        ctx.clip();
-        externalTran.series.slice(0, 4).forEach((s, si) => {
-          const cfg = chConfigs[si] ?? defaultDsoChannel();
-          if (!cfg.enabled) return;
-          const peak = s.values.reduce((m, v) => Math.max(m, Math.abs(v)), 0.05);
-          const vDiv = cfg.autoScale ? niceVPerDiv(peak * 2.1) : cfg.vPerDiv;
-          const midY = padT + plotH * 0.5 - (cfg.offsetDiv * plotH) / 8;
-          const pxPerV = plotH / (vDiv * 8);
-          ctx.strokeStyle = theme.chColors[si];
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          for (let i = 0; i < len; i++) {
-            const x = padL + (i / Math.max(1, len - 1)) * plotW;
-            const y = Math.max(padT, Math.min(padT + plotH, midY - s.values[i] * pxPerV));
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        });
-        ctx.restore();
-        ctx.restore();
-        return;
-      }
-
-      const dt = Math.max(1e-12, store.scopeSampleDt);
-      const n = Math.max(64, Math.min(windowSamples, store.scopeSize - 32));
-      const trigFrac = Math.max(0.1, Math.min(0.9, 0.2 + delayDiv / 10));
-      const preSamples = Math.round(trigFrac * n);
-      const postSamples = Math.max(4, n - preSamples);
-      const extractCount = Math.min(store.scopeSize, Math.max(n + 64, n * 3));
-      const holdoffSamples = Math.round((holdoffPct / 100) * n);
+      const trigFrac = Math.max(0.05, Math.min(0.95, 0.5 + delayDiv / 10));
+      let n = Math.max(64, Math.min(windowSamples, store.scopeSize - 32));
+      let preSamples = Math.round(trigFrac * n);
 
       let frame: CapturedFrame;
-      const frozenSource = lastValidFrameRef.current ?? lastRenderedFrameRef.current;
-      if (!running && frozenSource) {
-        frame = { ...frozenSource, trigStatus: 'STOP' };
+
+      // Unified SPICE .tran capture rendering path
+      if (externalTran && externalTran.series.length > 0 && showSpiceTran) {
+        const tLen = externalTran.times.length;
+        const tStart = externalTran.times[0] ?? 0;
+        const tEnd = externalTran.times[tLen - 1] ?? 1e-3;
+        const outLen = Math.max(64, Math.min(2048, tLen));
+        const tranDt = outLen > 1 ? Math.max(1e-12, (tEnd - tStart) / (outLen - 1)) : 1e-5;
+        const samples = [0, 1, 2, 3].map((ch) => {
+          const s = externalTran.series[ch];
+          if (!s) return new Float64Array(outLen);
+          const resampled = resampleTimeWindow(externalTran.times, s.values, tStart, tEnd, outLen);
+          if (chConfigs[ch].coupling === 'GND') resampled.fill(0);
+          else if (chConfigs[ch].coupling === 'AC') {
+            let sum = 0;
+            for (let i = 0; i < outLen; i++) sum += resampled[i];
+            const mean = sum / outLen;
+            for (let i = 0; i < outLen; i++) resampled[i] -= mean;
+          }
+          if (chConfigs[ch].invert) {
+            for (let i = 0; i < outLen; i++) resampled[i] = -resampled[i];
+          }
+          return resampled;
+        });
+        n = outLen;
+        preSamples = 0;
+        frame = {
+          samples,
+          active: [0, 1, 2, 3].map((ch) => ch < externalTran.series.length),
+          labels: [0, 1, 2, 3].map((ch) => externalTran.series[ch]?.label ?? `CH${ch + 1}`),
+          units: ['V', 'V', 'V', 'V'],
+          dt: tranDt,
+          trigStatus: 'STOP',
+          trigRange: [-5, 5],
+          isExternalTran: true,
+          windowLen: outLen
+        };
       } else {
-        const trigCfg = chConfigs[trigSrc] ?? chConfigs[0];
-        const rawChannels = [0, 1, 2, 3].map((ch) =>
-          store.scopeChannelActive[ch]
-            ? extractChronological(
-                store.scopeChannels[ch],
-                store.scopeSize,
-                store.scopeWritePtr,
-                extractCount,
-                chConfigs[ch].coupling,
-                chConfigs[ch].invert
-              )
-            : new Float64Array(extractCount)
-        );
+        const validCount = store.scopeSampleCount;
+        const frozenSource = lastValidFrameRef.current ?? lastRenderedFrameRef.current;
 
-        const trigRaw = rawChannels[trigSrc];
-        const trigRes = store.scopeChannelActive[trigSrc]
-          ? findStabilizedTrigger(trigRaw, {
-              edge: trigEdge,
-              level: trigLevelV,
-              preSamples,
-              postSamples,
-              holdoffSamples,
-              hfReject
-            })
-          : {
-              triggered: false,
-              exactTrigIdx: extractCount - 1 - postSamples,
-              startExact: Math.max(0, extractCount - n),
-              levelV: trigLevelV,
-              vMin: -5,
-              vMax: 5
-            };
-
-        trigStatsRangeRef.current = [trigRes.vMin, trigRes.vMax];
-
-        if (trigRes.triggered) {
-          const aligned = [0, 1, 2, 3].map((ch) =>
-            store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], trigRes.startExact, n) : new Float64Array(n)
-          );
+        if (!running && frozenSource && !frozenSource.isExternalTran) {
+          frame = { ...frozenSource, trigStatus: 'STOP' };
+          n = frame.windowLen;
+          preSamples = Math.round(trigFrac * n);
+        } else if (validCount < 4) {
           frame = {
-            samples: aligned,
+            samples: [new Float64Array(n), new Float64Array(n), new Float64Array(n), new Float64Array(n)],
             active: [...store.scopeChannelActive],
             labels: [...store.scopeChannelLabels],
-            dt,
-            trigStatus: "TRIG'D",
-            trigRange: [trigRes.vMin, trigRes.vMax]
-          };
-          lastValidFrameRef.current = frame;
-          if (sweepMode === 'single') {
-            setRunning(false);
-          }
-        } else if ((sweepMode === 'normal' || sweepMode === 'single') && lastValidFrameRef.current) {
-          frame = {
-            ...lastValidFrameRef.current,
+            units: [...store.scopeChannelUnits],
+            dt: Math.max(1e-12, store.scopeSampleDt),
             trigStatus: 'WAIT',
-            trigRange: [trigRes.vMin, trigRes.vMax]
+            trigRange: [-5, 5],
+            windowLen: n
           };
         } else {
-          // Auto free-run fallback (or Single waiting before first valid trigger)
-          const fallbackStart = Math.max(0, extractCount - n);
-          const untriggered = [0, 1, 2, 3].map((ch) =>
-            store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], fallbackStart, n) : new Float64Array(n)
-          );
-          frame = {
-            samples: untriggered,
-            active: [...store.scopeChannelActive],
-            labels: [...store.scopeChannelLabels],
-            dt,
-            trigStatus: sweepMode === 'auto' ? (trigCfg.coupling === 'GND' ? 'AUTO' : 'AUTO') : 'WAIT',
-            trigRange: [trigRes.vMin, trigRes.vMax]
-          };
+          const postSamples = Math.max(4, n - preSamples);
+          const extractMax = Math.min(store.scopeSize, validCount, Math.max(n + 64, n * 3));
+          const timesRaw = extractTimestampsChronological(store.scopeTimes, store.scopeSize, store.scopeWritePtr, validCount, extractMax);
+
+          // Check whether buffer timestamps are non-uniform (e.g. Speed changed or solver halved dt)
+          let dtMin = Infinity;
+          let dtMax = 0;
+          for (let i = 1; i < timesRaw.length; i++) {
+            const d = timesRaw[i] - timesRaw[i - 1];
+            if (d > 0) {
+              if (d < dtMin) dtMin = d;
+              if (d > dtMax) dtMax = d;
+            }
+          }
+          const isNonUniform = Number.isFinite(dtMin) && dtMax > dtMin * 1.05 && timesRaw[timesRaw.length - 1] > timesRaw[0];
+          let dt = Math.max(1e-12, store.scopeSampleDt);
+
+          let rawChannels: Float64Array[];
+          let bufLen = extractMax;
+          let bufTimes: Float64Array;
+
+          if (isNonUniform) {
+            const tEnd = timesRaw[timesRaw.length - 1];
+            const tStart = timesRaw[0];
+            const totalSpan = Math.max(1e-12, tEnd - tStart);
+            bufLen = Math.min(store.scopeSize, Math.max(n, extractMax));
+            dt = totalSpan / Math.max(1, bufLen - 1);
+            bufTimes = new Float64Array(bufLen);
+            for (let i = 0; i < bufLen; i++) bufTimes[i] = tStart + i * dt;
+
+            rawChannels = [0, 1, 2, 3].map((ch) => {
+              if (!store.scopeChannelActive[ch]) return new Float64Array(bufLen);
+              const dcRaw = extractValidChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, validCount, extractMax, 'DC', false);
+              const uni = resampleTimeWindow(timesRaw, dcRaw, tStart, tEnd, bufLen);
+              const cfg = chConfigs[ch];
+              if (cfg.coupling === 'GND') {
+                uni.fill(0);
+              } else if (cfg.coupling === 'AC') {
+                let sum = 0;
+                for (let i = 0; i < bufLen; i++) sum += uni[i];
+                const mean = sum / bufLen;
+                for (let i = 0; i < bufLen; i++) uni[i] -= mean;
+              }
+              if (cfg.invert) {
+                for (let i = 0; i < bufLen; i++) uni[i] = -uni[i];
+              }
+              return uni;
+            });
+          } else {
+            if (timesRaw.length >= 2 && timesRaw[timesRaw.length - 1] > timesRaw[0]) {
+              dt = Math.max(1e-12, (timesRaw[timesRaw.length - 1] - timesRaw[0]) / (timesRaw.length - 1));
+            }
+            bufTimes = timesRaw;
+            bufLen = timesRaw.length;
+            rawChannels = [0, 1, 2, 3].map((ch) =>
+              store.scopeChannelActive[ch]
+                ? extractValidChronological(store.scopeChannels[ch], store.scopeSize, store.scopeWritePtr, validCount, extractMax, chConfigs[ch].coupling, chConfigs[ch].invert)
+                : new Float64Array(bufLen)
+            );
+          }
+
+          const holdoffSamples = Math.round((holdoffPct / 100) * n);
+          const trigCfg = chConfigs[trigSrc] ?? chConfigs[0];
+
+          // Map Single-shot arm counter into minTrigIdx inside the current buffer
+          let minTrigIdx: number | undefined;
+          if (sweepMode === 'single' && singleArmTotalRef.current !== null) {
+            const bufStartTotal = store.scopeTotalSamples - extractMax;
+            const samplesSinceStart = Math.max(0, singleArmTotalRef.current - bufStartTotal);
+            minTrigIdx = (samplesSinceStart / Math.max(1, extractMax)) * bufLen;
+            if (minTrigIdx > bufLen - 1 - postSamples) {
+              minTrigIdx = bufLen; // force WAIT until enough new samples arrive
+            }
+          }
+
+          // Map previous trigger timestamp into causal anchorIdx for jitter-free burst holdoff
+          let anchorIdx: number | undefined;
+          if (lastTrigTimeRef.current !== null && bufTimes.length >= 2 && holdoffSamples > 0) {
+            const t0 = bufTimes[0];
+            const t1 = bufTimes[bufTimes.length - 1];
+            if (lastTrigTimeRef.current >= t0 && lastTrigTimeRef.current <= t1) {
+              anchorIdx = ((lastTrigTimeRef.current - t0) / Math.max(1e-12, t1 - t0)) * (bufLen - 1);
+            }
+          }
+
+          const trigRaw = rawChannels[trigSrc];
+          const trigRes = store.scopeChannelActive[trigSrc] && bufLen >= 4
+            ? findStabilizedTrigger(trigRaw, {
+                edge: trigEdge,
+                level: trigLevelV,
+                preSamples,
+                postSamples,
+                holdoffSamples,
+                hfReject,
+                minTrigIdx,
+                anchorIdx
+              })
+            : {
+                triggered: false,
+                exactTrigIdx: Math.max(0, bufLen - 1 - postSamples),
+                startExact: Math.max(0, bufLen - n),
+                levelV: trigLevelV,
+                vMin: -5,
+                vMax: 5
+              };
+
+          trigStatsRangeRef.current = [trigRes.vMin, trigRes.vMax];
+
+          if (trigRes.triggered) {
+            const aligned = [0, 1, 2, 3].map((ch) =>
+              store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], trigRes.startExact, n) : new Float64Array(n)
+            );
+            const tIdx = Math.max(0, Math.min(bufTimes.length - 1, Math.round(trigRes.exactTrigIdx)));
+            lastTrigTimeRef.current = bufTimes[tIdx] ?? null;
+
+            frame = {
+              samples: aligned,
+              active: [...store.scopeChannelActive],
+              labels: [...store.scopeChannelLabels],
+              units: [...store.scopeChannelUnits],
+              dt,
+              trigStatus: "TRIG'D",
+              trigRange: [trigRes.vMin, trigRes.vMax],
+              windowLen: n
+            };
+            lastValidFrameRef.current = frame;
+            if (sweepMode === 'single') {
+              singleArmTotalRef.current = null;
+              setRunning(false);
+            }
+          } else if ((sweepMode === 'normal' || sweepMode === 'single') && lastValidFrameRef.current && !lastValidFrameRef.current.isExternalTran) {
+            frame = {
+              ...lastValidFrameRef.current,
+              trigStatus: 'WAIT',
+              trigRange: [trigRes.vMin, trigRes.vMax]
+            };
+          } else {
+            // Auto free-run fallback (or Single waiting before first valid post-arm trigger)
+            const fallbackStart = Math.max(0, bufLen - n);
+            const untriggered = [0, 1, 2, 3].map((ch) =>
+              store.scopeChannelActive[ch] ? resampleWindow(rawChannels[ch], fallbackStart, n) : new Float64Array(n)
+            );
+            frame = {
+              samples: untriggered,
+              active: [...store.scopeChannelActive],
+              labels: [...store.scopeChannelLabels],
+              units: [...store.scopeChannelUnits],
+              dt,
+              trigStatus: sweepMode === 'auto' ? (trigCfg.coupling === 'GND' ? 'AUTO' : 'AUTO') : 'WAIT',
+              trigRange: [trigRes.vMin, trigRes.vMax],
+              windowLen: n
+            };
+          }
+          lastRenderedFrameRef.current = frame;
         }
-        lastRenderedFrameRef.current = frame;
       }
 
       const activeChs = [0, 1, 2, 3].filter((ch) => frame.active[ch] && chConfigs[ch].enabled);
@@ -412,19 +650,22 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         return niceVPerDiv(absPeak * 2.1);
       });
 
-      // Math trace
+      // Math trace with real dt for derivative
       let mathValues: Float64Array | null = null;
       let mathLabel = '';
+      let mathUnit = frame.units[0] ?? 'V';
       if (mathMode !== 'off' && frame.active[0] && (mathMode === 'ddt' || frame.active[1])) {
         mathValues = new Float64Array(n);
         const a = frame.samples[0];
         const b = frame.samples[1];
+        const safeDt = Math.max(1e-12, frame.dt);
         mathLabel = mathMode === 'diff' ? 'CH1−CH2' : mathMode === 'add' ? 'CH1+CH2' : mathMode === 'mul' ? 'CH1×CH2' : 'd/dt(CH1)';
+        mathUnit = mathMode === 'ddt' ? `${frame.units[0]}/s` : mathMode === 'mul' ? `${frame.units[0]}·${frame.units[1]}` : frame.units[0];
         for (let i = 0; i < n; i++) {
           if (mathMode === 'diff') mathValues[i] = a[i] - b[i];
           else if (mathMode === 'add') mathValues[i] = a[i] + b[i];
           else if (mathMode === 'mul') mathValues[i] = a[i] * b[i];
-          else mathValues[i] = i === 0 ? 0 : (a[i] - a[i - 1]) * 0.1;
+          else mathValues[i] = i === 0 ? (n > 1 ? (a[1] - a[0]) / safeDt : 0) : (a[i] - a[i - 1]) / safeDt;
         }
       }
 
@@ -442,11 +683,12 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
       ctx.fillStyle = theme.isDark ? '#0f172a' : '#e2e8f0';
       ctx.fillRect(0, 0, W, padT - 2);
       let bx = 8;
-      const chipMaxRight = W > 420 ? W * 0.40 : W - 165;
+      const chipMaxRight = W > 420 ? W * 0.42 : W - 165;
       for (const ch of [0, 1, 2, 3]) {
         if (!frame.active[ch]) continue;
         const cfg = chConfigs[ch];
-        const chipTxt = `${ch + 1}:${formatSiValue(effectiveVDiv[ch], 'V/', 1)}${cfg.enabled ? ` ${cfg.coupling}` : ' OFF'}`;
+        const unit = frame.units[ch] ?? 'V';
+        const chipTxt = `${ch + 1}:${formatAxisUnit(effectiveVDiv[ch], unit, '/', 1)}${cfg.enabled ? ` ${cfg.coupling}` : ' OFF'}`;
         ctx.font = '700 9.5px var(--font-mono), monospace';
         const cw = ctx.measureText(chipTxt).width + 8;
         if (bx + cw > chipMaxRight) break;
@@ -465,8 +707,10 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         ctx.fillText(`${formatSiValue(timePerDiv, 's/div', 2)} · H:${formatSiValue(delaySec, 's', 1)}`, W * 0.54, 13);
       }
 
-      const trigCol =
-        frame.trigStatus === "TRIG'D"
+      const trigUnit = frame.units[trigSrc] ?? 'V';
+      const trigCol = frame.isExternalTran
+        ? theme.accent
+        : frame.trigStatus === "TRIG'D"
           ? '#22c55e'
           : frame.trigStatus === 'STOP'
             ? '#ef4444'
@@ -475,7 +719,13 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
       ctx.fillStyle = trigCol;
       ctx.font = '800 9.5px var(--font-mono), monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`${frame.trigStatus} ${edgeArrow} C${trigSrc + 1} ${formatSiValue(trigLevelV, 'V', 2)}`, W - 8, 13);
+      ctx.fillText(
+        frame.isExternalTran
+          ? `SPICE .TRAN · ${n} pts`
+          : `${frame.trigStatus} ${edgeArrow} C${trigSrc + 1} ${formatSiValue(trigLevelV, trigUnit, 2)}`,
+        W - 8,
+        13
+      );
 
       // 2. Main Plotting Area
       let fftSubY = padT;
@@ -485,6 +735,23 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         fftSubY = padT + mainPlotH + 8;
         fftSubH = Math.max(30, plotH - mainPlotH - 8);
       }
+
+      // Store geometry for interactive trigger/delay/cursor canvas dragging
+      const tCfgForMeta = chConfigs[trigSrc] ?? chConfigs[0];
+      const tMidYForMeta = padT + mainPlotH * 0.5 - (tCfgForMeta.offsetDiv * mainPlotH) / 8;
+      const tPxPerVForMeta = mainPlotH / (effectiveVDiv[trigSrc] * 8);
+      const trigYForMeta = Math.max(padT + 2, Math.min(padT + mainPlotH - 2, tMidYForMeta - trigLevelV * tPxPerVForMeta));
+      const trigXForMeta = padL + trigFrac * plotW;
+      dragMetaRef.current = {
+        trigY: trigYForMeta,
+        trigX: trigXForMeta,
+        trigMidY: tMidYForMeta,
+        trigPxPerV: tPxPerVForMeta,
+        plotW,
+        plotH: mainPlotH,
+        padL,
+        padT
+      };
 
       if (activeChs.length === 0) {
         drawKeysightGraticule(ctx, padL, padT, plotW, plotH, theme.gridLine, theme.borderStrong);
@@ -523,8 +790,10 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           const ly = padT + idx * (laneH + gap);
           const cfg = chConfigs[ch];
           const vDiv = effectiveVDiv[ch];
-          const midY = ly + laneH * 0.5 - (cfg.offsetDiv * laneH) / 6;
-          const pxPerV = laneH / (vDiv * 6);
+          const unit = frame.units[ch] ?? 'V';
+          // Match the 8-division graticule drawn inside each lane
+          const midY = ly + laneH * 0.5 - (cfg.offsetDiv * laneH) / 8;
+          const pxPerV = laneH / (vDiv * 8);
           drawKeysightGraticule(ctx, padL, ly, plotW, laneH, theme.gridLine, theme.borderStrong);
           drawGroundMarker(ctx, 2, Math.max(ly + 6, Math.min(ly + laneH - 6, midY)), ch + 1, theme.chColors[ch]);
 
@@ -545,7 +814,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           ctx.fillStyle = theme.chColors[ch];
           ctx.font = '700 9.5px var(--font-mono), monospace';
           ctx.textAlign = 'left';
-          ctx.fillText(`${frame.labels[ch]} · ${formatSiValue(vDiv, 'V/div', 1)}`, padL + 6, ly + 12);
+          ctx.fillText(`${frame.labels[ch]} · ${formatAxisUnit(vDiv, unit, '/div', 1)}`, padL + 6, ly + 12);
           ctx.restore();
         });
 
@@ -556,7 +825,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           for (let i = 0; i < n; i++) mPeak = Math.max(mPeak, Math.abs(mathValues[i]));
           const mDiv = niceVPerDiv(mPeak * 2.1);
           const midY = ly + laneH * 0.5;
-          const pxPerV = laneH / (mDiv * 6);
+          const pxPerV = laneH / (mDiv * 8);
           drawKeysightGraticule(ctx, padL, ly, plotW, laneH, theme.gridLine, theme.borderStrong);
           ctx.save();
           ctx.beginPath();
@@ -575,24 +844,24 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           ctx.fillStyle = '#e879f9';
           ctx.font = '700 9.5px var(--font-mono), monospace';
           ctx.textAlign = 'left';
-          ctx.fillText(`MATH ${mathLabel} · ${formatSiValue(mDiv, 'V/div', 1)}`, padL + 6, ly + 12);
+          ctx.fillText(`MATH ${mathLabel} · ${formatAxisUnit(mDiv, mathUnit, '/div', 1)}`, padL + 6, ly + 12);
           ctx.restore();
         }
 
-        // Top amber T▼ trigger time marker shared across all aligned lanes
-        const trigX = padL + trigFrac * plotW;
-        ctx.fillStyle = '#f59e0b';
-        ctx.beginPath();
-        ctx.moveTo(trigX - 5, padT);
-        ctx.lineTo(trigX + 5, padT);
-        ctx.lineTo(trigX, padT + 6);
-        ctx.closePath();
-        ctx.fill();
+        if (!frame.isExternalTran) {
+          ctx.fillStyle = '#f59e0b';
+          ctx.beginPath();
+          ctx.moveTo(trigXForMeta - 5, padT);
+          ctx.lineTo(trigXForMeta + 5, padT);
+          ctx.lineTo(trigXForMeta, padT + 6);
+          ctx.closePath();
+          ctx.fill();
+        }
       } else {
         // 'main' or top portion of 'splitFft'
         drawKeysightGraticule(ctx, padL, padT, plotW, mainPlotH, theme.gridLine, theme.borderStrong);
 
-        // Phosphor persistence management
+        // Phosphor persistence management — only fade/accumulate while actively running
         const sigKey = `${Math.round(plotW)}x${Math.round(mainPlotH)}:${viewMode}:${windowSamples}:${effectiveVDiv.join(',')}`;
         if (persist) {
           if (!persistCanvasRef.current) persistCanvasRef.current = document.createElement('canvas');
@@ -605,7 +874,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
             persistSigRef.current = sigKey;
           }
           const pCtx = pCan.getContext('2d');
-          if (pCtx) {
+          if (pCtx && running && frame.trigStatus !== 'STOP' && !frame.isExternalTran) {
             pCtx.save();
             pCtx.setTransform(1, 0, 0, 1, 0, 0);
             pCtx.globalCompositeOperation = 'destination-out';
@@ -630,8 +899,8 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
               pCtx.stroke();
             }
             pCtx.restore();
-            ctx.drawImage(pCan, padL, padT, plotW, mainPlotH);
           }
+          ctx.drawImage(pCan, padL, padT, plotW, mainPlotH);
         }
 
         // Ground markers on left bezel
@@ -641,26 +910,23 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           drawGroundMarker(ctx, 2, Math.max(padT + 6, Math.min(padT + mainPlotH - 6, midY)), ch + 1, theme.chColors[ch]);
         }
 
-        // Trigger horizontal marker ◄T & vertical T▼
-        const trigX = padL + trigFrac * plotW;
-        ctx.fillStyle = '#f59e0b';
-        ctx.beginPath();
-        ctx.moveTo(trigX - 5, padT);
-        ctx.lineTo(trigX + 5, padT);
-        ctx.lineTo(trigX, padT + 6);
-        ctx.closePath();
-        ctx.fill();
+        // Trigger horizontal marker ◄T & vertical T▼ (hidden during external .tran view)
+        if (!frame.isExternalTran) {
+          ctx.fillStyle = '#f59e0b';
+          ctx.beginPath();
+          ctx.moveTo(trigXForMeta - 5, padT);
+          ctx.lineTo(trigXForMeta + 5, padT);
+          ctx.lineTo(trigXForMeta, padT + 6);
+          ctx.closePath();
+          ctx.fill();
 
-        const tCfg = chConfigs[trigSrc] ?? chConfigs[0];
-        const tMidY = padT + mainPlotH * 0.5 - (tCfg.offsetDiv * mainPlotH) / 8;
-        const tPxPerV = mainPlotH / (effectiveVDiv[trigSrc] * 8);
-        const trigY = Math.max(padT + 2, Math.min(padT + mainPlotH - 2, tMidY - trigLevelV * tPxPerV));
-        ctx.beginPath();
-        ctx.moveTo(padL + plotW + 1, trigY);
-        ctx.lineTo(padL + plotW + 10, trigY - 4);
-        ctx.lineTo(padL + plotW + 10, trigY + 4);
-        ctx.closePath();
-        ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(padL + plotW + 1, trigYForMeta);
+          ctx.lineTo(padL + plotW + 10, trigYForMeta - 4);
+          ctx.lineTo(padL + plotW + 10, trigYForMeta + 4);
+          ctx.closePath();
+          ctx.fill();
+        }
 
         // Traces clipped inside graticule
         ctx.save();
@@ -668,13 +934,15 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         ctx.rect(padL + 1, padT + 1, plotW - 2, mainPlotH - 2);
         ctx.clip();
 
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.32)';
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(padL, trigY);
-        ctx.lineTo(padL + plotW, trigY);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (!frame.isExternalTran) {
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.32)';
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(padL, trigYForMeta);
+          ctx.lineTo(padL + plotW, trigYForMeta);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
         for (const ch of activeChs) {
           const cfg = chConfigs[ch];
@@ -755,10 +1023,10 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         }
       }
 
-      // 3. Cursors X1 / X2 (in time-domain views)
+      // 3. Cursors X1 / X2 (toggleable, in time-domain views)
       let dvCursors = 0;
       const cursorH = viewMode === 'splitFft' ? mainPlotH : plotH;
-      if (viewMode !== 'xy' && activeChs.length > 0) {
+      if (showCursors && viewMode !== 'xy' && activeChs.length > 0) {
         const c1x = padL + cursor1 * plotW;
         const c2x = padL + cursor2 * plotW;
         ctx.save();
@@ -796,6 +1064,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
 
       // 4. Bottom Live Measurement Tray
       const selChIdx = frame.active[selectedCh] ? selectedCh : (activeChs[0] ?? 0);
+      const selUnit = frame.units[selChIdx] ?? 'V';
       const st = statsAll[selChIdx];
       const phaseDeg = frame.active[0] && frame.active[1] ? measurePhaseDeg(frame.samples[0], frame.samples[1], frame.dt) : null;
       const dtCursors = Math.abs(cursor2 - cursor1) * n * frame.dt;
@@ -803,18 +1072,23 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
       const trayRow1 = [
         `C${selChIdx + 1} Freq:${st.freqHz > 0 ? formatSiValue(st.freqHz, 'Hz', 2) : '—'}`,
         `T:${st.periodS > 0 ? formatSiValue(st.periodS, 's', 2) : '—'}`,
-        `Vpp:${formatSiValue(st.vpp, 'V', 2)}`,
-        `RMS:${formatSiValue(st.rms, 'V', 2)}`,
+        `pp:${formatSiValue(st.vpp, selUnit, 2)}`,
+        `RMS:${formatSiValue(st.rms, selUnit, 2)}`,
         `Duty:${st.dutyPct > 0 ? `${st.dutyPct.toFixed(1)}%` : '—'}`,
         `Rise:${st.riseTimeS > 0 ? formatSiValue(st.riseTimeS, 's', 2) : '—'}`
       ].join(' · ');
 
-      const trayRow2 = [
-        phaseDeg !== null ? `Phase(1→2):${phaseDeg.toFixed(1)}°` : 'Phase:—',
-        `ΔX:${formatSiValue(dtCursors, 's', 2)}`,
-        `1/ΔX:${dtCursors > 1e-12 ? formatSiValue(1 / dtCursors, 'Hz', 2) : '—'}`,
-        `ΔY:${formatSiValue(dvCursors, 'V', 2)}`
-      ].join(' · ');
+      const trayRow2 = showCursors
+        ? [
+            phaseDeg !== null ? `Phase(1→2):${phaseDeg.toFixed(1)}°` : 'Phase:—',
+            `ΔX:${formatSiValue(dtCursors, 's', 2)}`,
+            `1/ΔX:${dtCursors > 1e-12 ? formatSiValue(1 / dtCursors, 'Hz', 2) : '—'}`,
+            `ΔY:${formatSiValue(dvCursors, selUnit, 2)}`
+          ].join(' · ')
+        : [
+            phaseDeg !== null ? `Phase(1→2):${phaseDeg.toFixed(1)}°` : 'Phase:—',
+            'Drag ◄T / T▼ on plot to adjust trigger'
+          ].join(' · ');
 
       ctx.fillStyle = theme.textPrimary;
       ctx.font = '600 9.5px var(--font-mono), monospace';
@@ -833,6 +1107,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           trigStatus: frame.trigStatus,
           activeFlags: frame.active,
           labels: frame.labels,
+          units: frame.units,
           vDivs: effectiveVDiv,
           trigMinV: frame.trigRange[0],
           trigMaxV: frame.trigRange[1],
@@ -853,10 +1128,14 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
     externalTran,
     hfReject,
     holdoffPct,
+    isVisible,
     mathMode,
     persist,
+    runAutoSet,
     running,
     selectedCh,
+    showCursors,
+    showSpiceTran,
     store,
     sweepMode,
     trigEdge,
@@ -868,33 +1147,73 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const plotW = Math.max(40, rect.width - 38);
-    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left - 22) / plotW));
-    const px1 = Math.abs(norm - cursor1) * plotW;
-    const px2 = Math.abs(norm - cursor2) * plotW;
-    if (px1 <= 12 || px1 <= px2) {
-      dragCursorRef.current = 1;
-      setCursor1(norm);
-    } else {
-      dragCursorRef.current = 2;
-      setCursor2(norm);
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const m = dragMetaRef.current;
+    const isExt = Boolean(externalTran && externalTran.series.length > 0 && showSpiceTran);
+
+    // 1. Trigger level triangle ◄T or horizontal dashed trigger line
+    if (!isExt && (viewMode === 'main' || viewMode === 'splitFft')) {
+      const nearLevelTriangle = Math.abs(x - (m.padL + m.plotW + 5)) <= 16 && Math.abs(y - m.trigY) <= 14;
+      const nearLevelLine = x >= m.padL && x <= m.padL + m.plotW && Math.abs(y - m.trigY) <= 7;
+      if (nearLevelTriangle || nearLevelLine) {
+        dragTargetRef.current = 'trigLevel';
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
     }
-    e.currentTarget.setPointerCapture(e.pointerId);
+
+    // 2. Top trigger horizontal position marker T▼
+    if (!isExt && (viewMode === 'main' || viewMode === 'splitFft' || viewMode === 'lanes')) {
+      const nearDelayTriangle = Math.abs(x - m.trigX) <= 14 && Math.abs(y - m.padT) <= 16;
+      if (nearDelayTriangle) {
+        dragTargetRef.current = 'delay';
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
+    // 3. Cursors X1/X2 (when enabled)
+    if (showCursors && viewMode !== 'xy') {
+      const norm = Math.max(0, Math.min(1, (x - m.padL) / Math.max(40, m.plotW)));
+      const px1 = Math.abs(norm - cursor1) * m.plotW;
+      const px2 = Math.abs(norm - cursor2) * m.plotW;
+      if (px1 <= 12 || px1 <= px2) {
+        dragTargetRef.current = 'cursor1';
+        setCursor1(norm);
+      } else {
+        dragTargetRef.current = 'cursor2';
+        setCursor2(norm);
+      }
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const which = dragCursorRef.current;
-    if (!which) return;
+    const target = dragTargetRef.current;
+    if (!target) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const plotW = Math.max(40, rect.width - 38);
-    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left - 22) / plotW));
-    if (which === 1) setCursor1(norm);
-    else setCursor2(norm);
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const m = dragMetaRef.current;
+
+    if (target === 'trigLevel') {
+      const rawV = (m.trigMidY - y) / Math.max(1e-9, m.trigPxPerV);
+      setTrigLevelV(Number(rawV.toPrecision(3)));
+    } else if (target === 'delay') {
+      const norm = Math.max(0.05, Math.min(0.95, (x - m.padL) / Math.max(40, m.plotW)));
+      const d = Math.max(-4, Math.min(4, Math.round((norm - 0.5) * 10 * 5) / 5));
+      setDelayDiv(d);
+    } else if (target === 'cursor1') {
+      setCursor1(Math.max(0, Math.min(1, (x - m.padL) / Math.max(40, m.plotW))));
+    } else if (target === 'cursor2') {
+      setCursor2(Math.max(0, Math.min(1, (x - m.padL) / Math.max(40, m.plotW))));
+    }
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (dragCursorRef.current) {
-      dragCursorRef.current = null;
+    if (dragTargetRef.current) {
+      dragTargetRef.current = null;
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -918,18 +1237,22 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
   };
 
   const selCfg = chConfigs[selectedCh];
+  const selUnit = summary.units[selectedCh] ?? 'V';
+  const trigUnit = summary.units[trigSrc] ?? 'V';
   const selVDiv = selCfg.autoScale ? summary.vDivs[selectedCh] : selCfg.vPerDiv;
   const vLogVal = Math.max(MIN_LOG_V, Math.min(MAX_LOG_V, Math.log10(Math.max(0.01, selVDiv))));
   const trigVDiv = chConfigs[trigSrc].autoScale ? summary.vDivs[trigSrc] : chConfigs[trigSrc].vPerDiv;
-  const trigRangeHalf = Math.max(
+  const liveTrigRangeHalf = Math.max(
     trigVDiv * 4,
     Math.abs(summary.trigMaxV) * 1.15,
     Math.abs(summary.trigMinV) * 1.15,
     Math.abs(trigLevelV) * 1.15,
     0.5
   );
+  const trigRangeHalf = trigSliderDragRangeRef.current ?? liveTrigRangeHalf;
   const timePerDivS = (Math.max(64, windowSamples) * Math.max(1e-12, summary.dt || store.scopeSampleDt)) / 10;
   const hasSelectedProbe = Boolean(probes?.some((p) => p.channel === selectedCh + 1));
+  const hasExternalTran = Boolean(externalTran && externalTran.series.length > 0);
 
   return (
     <div className="dock-body">
@@ -941,6 +1264,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
           onPointerDown={handleCanvasPointerDown}
           onPointerMove={handleCanvasPointerMove}
           onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
           onWheel={handleCanvasWheel}
         />
       </div>
@@ -966,19 +1290,43 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
             className="btn scope-tiny-btn"
             aria-pressed={sweepMode === 'single'}
             onClick={handleSingleShot}
+            title="Arm single-shot capture on next trigger edge"
           >
             Single
           </button>
           <button
             type="button"
-            className="btn scope-tiny-btn"
-            onClick={handleAutoScale}
-            title="Keysight AutoScale: lock trigger, 50% level, ~3 periods & V/div"
+            className="btn btn-primary scope-tiny-btn"
+            onClick={handleAutoSet}
+            title="Bench AutoSet: tune sim rate if needed, lock trigger, 50% level, smart AC/offset framing"
           >
             <Crosshair size={11} />
-            AutoScale
+            AutoSet
           </button>
         </div>
+
+        {hasExternalTran && (
+          <div className="scope-btn-row">
+            <button
+              type="button"
+              className="btn scope-tiny-btn"
+              style={{ flex: 1 }}
+              aria-pressed={showSpiceTran}
+              onClick={() => setShowSpiceTran(true)}
+            >
+              SPICE .tran
+            </button>
+            <button
+              type="button"
+              className="btn scope-tiny-btn"
+              style={{ flex: 1 }}
+              aria-pressed={!showSpiceTran}
+              onClick={() => setShowSpiceTran(false)}
+            >
+              Live
+            </button>
+          </div>
+        )}
 
         {/* 3 Zero-Scroll Bench Sub-Tabs */}
         <div className="dso-subtabs" role="tablist">
@@ -1003,21 +1351,32 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
         {subTab === 'trig' && (
           <>
             <div className="scope-btn-row">
-              {(['auto', 'normal'] as const).map((sm) => (
-                <button
-                  key={sm}
-                  type="button"
-                  className="btn scope-tiny-btn"
-                  style={{ flex: 1, textTransform: 'capitalize' }}
-                  aria-pressed={sweepMode === sm}
-                  onClick={() => {
-                    setSweepMode(sm);
-                    if (!running) setRunning(true);
-                  }}
-                >
-                  {sm}
-                </button>
-              ))}
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                style={{ flex: 1 }}
+                aria-pressed={sweepMode === 'auto'}
+                title="Auto (Free-run if no trigger)"
+                onClick={() => {
+                  setSweepMode('auto');
+                  if (!running) setRunning(true);
+                }}
+              >
+                Auto
+              </button>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                style={{ flex: 1 }}
+                aria-pressed={sweepMode === 'normal'}
+                title="Normal (Hold until trigger)"
+                onClick={() => {
+                  setSweepMode('normal');
+                  if (!running) setRunning(true);
+                }}
+              >
+                Norm
+              </button>
               {([
                 ['rising', '↑'],
                 ['falling', '↓'],
@@ -1070,7 +1429,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
             <div className="field-group">
               <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>Trig Level</span>
-                <span className="mono">{formatSiValue(trigLevelV, 'V', 2)}</span>
+                <span className="mono">{formatSiValue(trigLevelV, trigUnit, 2)}</span>
               </label>
               <input
                 type="range"
@@ -1078,6 +1437,15 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
                 max={trigRangeHalf}
                 step={trigRangeHalf / 80}
                 value={Math.max(-trigRangeHalf, Math.min(trigRangeHalf, trigLevelV))}
+                onPointerDown={() => {
+                  trigSliderDragRangeRef.current = liveTrigRangeHalf;
+                }}
+                onPointerUp={() => {
+                  trigSliderDragRangeRef.current = null;
+                }}
+                onBlur={() => {
+                  trigSliderDragRangeRef.current = null;
+                }}
                 onChange={(e) => setTrigLevelV(Number(Number(e.target.value).toPrecision(3)))}
               />
             </div>
@@ -1129,8 +1497,9 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
                 className="btn scope-tiny-btn"
                 aria-pressed={selCfg.autoScale}
                 onClick={() => updateChannel(selectedCh, { autoScale: !selCfg.autoScale })}
+                title="Automatically fit vertical scale for this channel"
               >
-                Auto
+                Auto Y
               </button>
               <button
                 type="button"
@@ -1162,7 +1531,7 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
             <div className="field-group">
               <label className="field-label" style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>C{selectedCh + 1} Scale</span>
-                <span className="mono">{formatSiValue(selVDiv, 'V/div', 2)}</span>
+                <span className="mono">{formatAxisUnit(selVDiv, selUnit, '/div', 2)}</span>
               </label>
               <input
                 type="range"
@@ -1235,8 +1604,8 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
               </label>
               <input
                 type="range"
-                min={-3}
-                max={3}
+                min={-4}
+                max={4}
                 step={0.2}
                 value={delayDiv}
                 onChange={(e) => setDelayDiv(Number(e.target.value))}
@@ -1258,6 +1627,15 @@ export function ScopeCanvas({ store, externalTran, probes, onRemoveProbe }: Scop
                 onClick={() => setPersist((v) => !v)}
               >
                 Persist
+              </button>
+              <button
+                type="button"
+                className="btn scope-tiny-btn"
+                aria-pressed={showCursors}
+                onClick={() => setShowCursors((v) => !v)}
+                title="Show draggable X1/X2 measurement cursors"
+              >
+                Cursors
               </button>
             </div>
 

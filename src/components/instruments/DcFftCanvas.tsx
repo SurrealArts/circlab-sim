@@ -19,8 +19,11 @@ interface DcFftCanvasProps {
 export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, onRunTran }: DcFftCanvasProps) {
   const [view, setView] = useState<SubView>('fft');
   const [fftWin, setFftWin] = useState<FftWindow>('hann');
+  const [fftTraceIdx, setFftTraceIdx] = useState<number>(0);
+  const [dcMode, setDcMode] = useState<'voltages' | 'currents'>('voltages');
   const [mathExpr, setMathExpr] = useState('V(OUT)');
-  const [, setThemeTick] = useState(0);
+  const [themeTick, setThemeTick] = useState(0);
+  const [resizeTick, setResizeTick] = useState(0);
   useEffect(() => {
     const obs = new MutationObserver(() => setThemeTick((n) => n + 1));
     const meta = document.querySelector('meta[name="color-scheme"]');
@@ -30,10 +33,22 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ro = new ResizeObserver(() => setResizeTick((n) => n + 1));
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
+
+  const safeFftIdx = tranResult && tranResult.series.length > 0
+    ? Math.min(fftTraceIdx, tranResult.series.length - 1)
+    : 0;
+
   const fftResult = useMemo(() => {
     if (!tranResult || tranResult.series.length === 0) return null;
-    return computeFft(tranResult.times, tranResult.series[0].values, fftWin);
-  }, [tranResult, fftWin]);
+    return computeFft(tranResult.times, tranResult.series[safeFftIdx].values, fftWin);
+  }, [tranResult, safeFftIdx, fftWin]);
 
   const mathSeries = useMemo(() => {
     if (!tranResult || tranResult.series.length === 0) return null;
@@ -43,12 +58,30 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
       length: len,
       dt,
       getTrace: (token) => {
-        const inner = token.replace(/^[VIP]\(|\)$/g, '').trim();
-        const found = tranResult.series.find((s) => s.label === inner || `V(${s.label})` === token);
-        return found ? found.values : null;
+        const inner = token.replace(/^[VIP]\(|\)$/gi, '').trim();
+        if (/^I\(/i.test(token.trim())) {
+          const curFound = tranResult.currentSeries?.find(
+            (s) => s.label === inner || s.label === token.trim() || `I(${s.label})` === token.trim()
+          );
+          if (curFound) return curFound.values;
+        }
+        const found = tranResult.series.find(
+          (s) => s.label === inner || `V(${s.label})` === token.trim()
+        );
+        if (found) return found.values;
+        const curFallback = tranResult.currentSeries?.find(
+          (s) => s.label === inner || `I(${s.label})` === token.trim()
+        );
+        return curFallback ? curFallback.values : null;
       }
     });
   }, [tranResult, mathExpr]);
+
+  const dcVisibleSeries = useMemo(() => {
+    if (!dcResult) return [];
+    const wantCurrent = dcMode === 'currents';
+    return dcResult.series.filter((s) => (wantCurrent ? /^I\(/i.test(s.label) : !/^I\(/i.test(s.label)));
+  }, [dcResult, dcMode]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -68,7 +101,7 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
     ctx.fillStyle = theme.isDark ? '#070b12' : '#f8fafd';
     ctx.fillRect(0, 0, w, h);
 
-    const pad = 42;
+    const pad = 48;
     const pw = Math.max(20, w - pad - 14);
     const ph = Math.max(20, h - 34);
 
@@ -81,18 +114,25 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
     }
     ctx.stroke();
 
-    if (view === 'dc' && dcResult && dcResult.series.length > 0) {
+    if (view === 'dc' && dcResult && dcVisibleSeries.length > 0) {
+      const plotSeries = dcVisibleSeries.slice(0, 4);
+      const unit = dcMode === 'currents' ? 'A' : 'V';
       let minY = Infinity;
       let maxY = -Infinity;
-      for (const s of dcResult.series) {
+      for (const s of plotSeries) {
         for (const v of s.values) {
           if (v < minY) minY = v;
           if (v > maxY) maxY = v;
         }
       }
-      if (maxY <= minY) maxY = minY + 1;
-      dcResult.series.slice(0, 4).forEach((s, idx) => {
-        ctx.strokeStyle = theme.chColors[idx];
+      if (!Number.isFinite(minY) || !Number.isFinite(maxY)) {
+        minY = 0;
+        maxY = 1;
+      } else if (maxY <= minY) {
+        maxY = minY + 1;
+      }
+      plotSeries.forEach((s, idx) => {
+        ctx.strokeStyle = theme.chColors[idx % 4];
         ctx.lineWidth = 2;
         ctx.beginPath();
         for (let i = 0; i < s.values.length; i++) {
@@ -102,12 +142,18 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
           else ctx.lineTo(x, y);
         }
         ctx.stroke();
+
+        // Color-coded legend
+        ctx.fillStyle = theme.chColors[idx % 4];
+        ctx.font = '600 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`— ${s.label}`, pad + 6, 22 + idx * 12);
       });
       ctx.fillStyle = theme.textSecondary;
       ctx.font = '500 10px monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(formatSiValue(maxY, 'V', 2), pad - 4, 20);
-      ctx.fillText(formatSiValue(minY, 'V', 2), pad - 4, 12 + ph);
+      ctx.fillText(formatSiValue(maxY, unit, 2), pad - 4, 20);
+      ctx.fillText(formatSiValue(minY, unit, 2), pad - 4, 12 + ph);
       ctx.textAlign = 'center';
       ctx.fillText(dcResult.xLabel, pad + pw * 0.5, h - 6);
     } else if (view === 'mc' && mcResult) {
@@ -180,7 +226,7 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
       ctx.textAlign = 'center';
       ctx.fillText('Run .tran, .dc, or Monte Carlo to populate plots', w / 2, h / 2);
     }
-  }, [view, dcResult, mcResult, fftResult, mathSeries]);
+  }, [view, dcResult, dcVisibleSeries, dcMode, mcResult, fftResult, mathSeries, themeTick, resizeTick]);
 
   return (
     <div className="dock-body">
@@ -204,8 +250,26 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
           </button>
         </div>
 
+        {view === 'dc' && (
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button type="button" className="btn" style={{ flex: 1, minBlockSize: 22, fontSize: 10.5 }} aria-pressed={dcMode === 'voltages'} onClick={() => setDcMode('voltages')}>
+              Voltages
+            </button>
+            <button type="button" className="btn" style={{ flex: 1, minBlockSize: 22, fontSize: 10.5 }} aria-pressed={dcMode === 'currents'} onClick={() => setDcMode('currents')}>
+              Currents
+            </button>
+          </div>
+        )}
+
         {view === 'fft' && (
           <>
+            {tranResult && tranResult.series.length > 0 && (
+              <select className="text-input" value={String(safeFftIdx)} onChange={(e) => setFftTraceIdx(Number(e.target.value))}>
+                {tranResult.series.map((s, i) => (
+                  <option key={s.label} value={String(i)}>{s.label}</option>
+                ))}
+              </select>
+            )}
             <select className="text-input" value={fftWin} onChange={(e) => setFftWin(e.target.value as FftWindow)}>
               <option value="hann">Hann Window</option>
               <option value="blackman-harris">Blackman-Harris</option>
@@ -223,7 +287,7 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
 
         {view === 'math' && (
           <div className="field-group">
-            <label className="field-label">Expression (V(a,b), db(), d(), rms())</label>
+            <label className="field-label">Expression (V(a,b), I(R1), db(), d(), rms())</label>
             <input type="text" className="text-input" value={mathExpr} onChange={(e) => setMathExpr(e.target.value)} />
           </div>
         )}

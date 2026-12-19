@@ -59,7 +59,8 @@ function solveDcNrLoop(
         params,
         time: 0,
         sourceScale,
-        gmin
+        gmin,
+        isDc: true
       });
       slot.model.stampDc?.({
         mna,
@@ -71,7 +72,8 @@ function solveDcNrLoop(
         params,
         time: 0,
         sourceScale,
-        gmin
+        gmin,
+        isDc: true
       });
     }
 

@@ -18,6 +18,7 @@ import type { NoiseResult } from './engine/solver/noiseSolver';
 import type { StepMcResult } from './engine/solver/stepMcSolver';
 import { LiveSimEngine } from './engine/solver/liveEngine';
 import { runOpAnalysis } from './engine/solver/opSolver';
+import { AudioBridge } from './store/audioBridge';
 import { AnalysisClient, type DcWorkerOutput, type TranWorkerOutput } from './workers/analysisClient';
 
 const STORAGE_KEY = 'circlab-sim:state:v1';
@@ -69,7 +70,7 @@ export function App() {
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [showOpOverlays, setShowOpOverlays] = useState(false);
-  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('charts');
+  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('scope');
   const [fitSignal, setFitSignal] = useState(1);
   const [focusPoint, setFocusPoint] = useState<Point | null>(null);
   const [telemetry, setTelemetry] = useState<LiveComponentTelemetry | null>(null);
@@ -81,14 +82,15 @@ export function App() {
   const [importExportTab, setImportExportTab] = useState<'import' | 'export' | null>(null);
   const [refOpen, setRefOpen] = useState(false);
   const [simRate, setSimRate] = useState<number>(0.02);
+  const [speakerAudioOn, setSpeakerAudioOn] = useState(false);
   const [isSmallViewport, setIsSmallViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 900 : false
+    typeof window !== 'undefined' ? window.innerWidth <= 980 : false
   );
   const [advisoryDismissed, setAdvisoryDismissed] = useState(false);
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'parts' | 'inspector'>('none');
 
   useEffect(() => {
-    const onResize = () => setIsSmallViewport(window.innerWidth < 900);
+    const onResize = () => setIsSmallViewport(window.innerWidth <= 980);
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
@@ -100,9 +102,54 @@ export function App() {
 
   const workerRef = useRef<AnalysisClient | null>(null);
   if (!workerRef.current) workerRef.current = new AnalysisClient();
+  const audioRef = useRef<AudioBridge | null>(null);
+  const audioReadPtrRef = useRef(0);
   const lastTuneRef = useRef(0);
 
-  useEffect(() => () => workerRef.current?.dispose(), []);
+  useEffect(() => () => {
+    workerRef.current?.dispose();
+    audioRef.current?.dispose();
+    audioRef.current = null;
+  }, []);
+
+  const hasSpeaker = useMemo(() => doc.components.some((c) => c.type === 'speaker'), [doc.components]);
+
+  useEffect(() => {
+    if (!speakerAudioOn || !hasSpeaker || !running || mode !== 'live') {
+      audioRef.current?.stop();
+      return;
+    }
+    if (!audioRef.current) audioRef.current = new AudioBridge();
+    const bridge = audioRef.current;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setInterval> | null = null;
+
+    void bridge.startCircuitStream(0.25).then((ok) => {
+      if (cancelled || !ok) return;
+      audioReadPtrRef.current = engine.store.audioWritePtr;
+      timerId = setInterval(() => {
+        const buf = engine.store.audioSamples;
+        const len = buf.length;
+        const wPtr = engine.store.audioWritePtr;
+        const rPtr = audioReadPtrRef.current;
+        const avail = (wPtr - rPtr + len) % len;
+        if (avail > 0) {
+          const chunk = new Float32Array(avail);
+          for (let i = 0; i < avail; i++) {
+            chunk[i] = buf[(rPtr + i) % len];
+          }
+          audioReadPtrRef.current = wPtr;
+          bridge.pushCircuitSpeakerSamples(chunk);
+        }
+      }, 33);
+    });
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearInterval(timerId);
+      bridge.stop();
+    };
+  }, [speakerAudioOn, hasSpeaker, running, mode, engine]);
 
   const compiled = useMemo(() => compileTopology(doc), [doc]);
 
@@ -110,7 +157,7 @@ export function App() {
   useEffect(() => {
     engine.loadCircuit(doc, true);
     engine.setSimRate(simRate);
-    engine.store.running = running;
+    engine.store.running = running && mode === 'live';
   }, [compiled.topologyKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -118,8 +165,8 @@ export function App() {
   }, [simRate, engine]);
 
   useEffect(() => {
-    engine.store.running = running;
-  }, [running, engine]);
+    engine.store.running = running && mode === 'live';
+  }, [running, mode, engine]);
 
   // Debounced localStorage persistence
   useEffect(() => {
@@ -244,6 +291,14 @@ export function App() {
     }));
   };
 
+  const clearAnalysisResults = useCallback(() => {
+    setAcResult(null);
+    setNoiseResult(null);
+    setTranResult(null);
+    setDcResult(null);
+    setMcResult(null);
+  }, []);
+
   const triggerAnalysisSuite = useCallback(async (targetDoc: CircuitDocument) => {
     const cli = workerRef.current;
     if (!cli) return;
@@ -253,9 +308,10 @@ export function App() {
       engine.store.resize(targetCompiled.nodeCount, targetCompiled.wireSegments.length);
     }
     engine.store.nodeVoltages.set(op.nodeVoltages);
+    const traceNets = targetDoc.probes.filter((p) => p.kind === 'voltage').map((p) => p.targetA);
     const [ac, tr] = await Promise.all([
       cli.runAc(targetDoc),
-      cli.runTran(targetDoc)
+      cli.runTran(targetDoc, undefined, traceNets.length > 0 ? traceNets : undefined)
     ]);
     if (ac) setAcResult(ac);
     if (tr) setTranResult(tr);
@@ -277,17 +333,62 @@ export function App() {
     }
   };
 
-  const handleUpdateComponent = (id: string, patch: Partial<ComponentInstance>) => {
-    const next = {
+  const STRUCTURAL_PARAM_KEYS = useMemo(() => new Set(['dipMode', 'esr', 'dcr', 'rOut', 'ideal', 'poles']), []);
+
+  const handleUpdateComponent = (id: string, patch: Partial<ComponentInstance>, liveOnly = false) => {
+    const prevComp = doc.components.find((c) => c.id === id);
+    if (!prevComp) return;
+    const next: CircuitDocument = {
       ...doc,
       components: doc.components.map((c) => (c.id === id ? { ...c, ...patch } : c))
     };
+
+    const touchedCoords =
+      (patch.rotation !== undefined && patch.rotation !== prevComp.rotation) ||
+      (patch.mirrorX !== undefined && patch.mirrorX !== prevComp.mirrorX) ||
+      (patch.mirrorY !== undefined && patch.mirrorY !== prevComp.mirrorY) ||
+      (patch.x !== undefined && patch.x !== prevComp.x) ||
+      (patch.y !== undefined && patch.y !== prevComp.y);
+    const presetChanged = patch.modelPreset !== undefined && patch.modelPreset !== prevComp.modelPreset;
+    const presetIdealFlip =
+      presetChanged && (patch.modelPreset === 'Ideal' || prevComp.modelPreset === 'Ideal');
+
+    const changedParamEntries: Array<[string, number | string]> = [];
+    let structuralParamChanged = false;
+    if (patch.params) {
+      for (const [k, v] of Object.entries(patch.params)) {
+        if (prevComp.params[k] !== v) {
+          changedParamEntries.push([k, v]);
+          if (STRUCTURAL_PARAM_KEYS.has(k)) structuralParamChanged = true;
+        }
+      }
+    }
+
+    const isStructural = touchedCoords || presetIdealFlip || structuralParamChanged;
+
+    if (liveOnly || (!isStructural && !presetChanged && patch.params !== undefined)) {
+      for (const [k, v] of changedParamEntries) {
+        engine.setParam(id, k, v);
+      }
+      commitDoc(next, !liveOnly);
+      return;
+    }
+
     commitDoc(next, true);
-    engine.loadCircuit(next, true);
+    if (presetChanged && !touchedCoords && !structuralParamChanged) {
+      engine.loadCircuit(next, false);
+    }
   };
 
   const handleAddProbe = (kind: 'voltage' | 'diff' | 'current' | 'power', targetA: string, targetB?: string) => {
-    const nextCh = ((doc.probes.length % 4) + 1) as 1 | 2 | 3 | 4;
+    const duplicate = doc.probes.some(
+      (p) => p.kind === kind && p.targetA === targetA && (p.targetB ?? '') === (targetB ?? '')
+    );
+    if (duplicate) return;
+
+    const used = new Set(doc.probes.map((p) => p.channel));
+    const free = ([1, 2, 3, 4] as const).find((ch) => !used.has(ch));
+    const nextCh = (free ?? (((doc.probes.length % 4) + 1) as 1 | 2 | 3 | 4)) as 1 | 2 | 3 | 4;
     const label = kind === 'diff' ? `V(${targetA},${targetB})` : kind === 'voltage' ? `V(${targetA})` : `${kind.toUpperCase()}(${targetA})`;
     const next: CircuitDocument = {
       ...doc,
@@ -297,7 +398,7 @@ export function App() {
       ]
     };
     commitDoc(next, true);
-    engine.loadCircuit(next, false);
+    engine.setProbes(next.probes);
   };
 
   const handleRemoveProbe = (channel: number) => {
@@ -306,10 +407,11 @@ export function App() {
       probes: doc.probes.filter((p) => p.channel !== channel)
     };
     commitDoc(next, true);
-    engine.loadCircuit(next, false);
+    engine.setProbes(next.probes);
   };
 
   const handleAddTuneSlider = (compId: string, paramKey: string) => {
+    if (doc.sliders.some((s) => s.componentId === compId && s.paramKey === paramKey)) return;
     const comp = doc.components.find((c) => c.id === compId);
     if (!comp) return;
     const cur = Number(comp.params[paramKey] ?? 1000) || 1000;
@@ -325,12 +427,23 @@ export function App() {
     commitDoc({ ...doc, sliders: [...doc.sliders, sl] }, true);
   };
 
+  const handleUpdateTuneSlider = (id: string, patch: Partial<TuneSliderDef>) => {
+    commitDoc({
+      ...doc,
+      sliders: doc.sliders.map((s) => (s.id === id ? { ...s, ...patch } : s))
+    }, false);
+  };
+
   const handleFocusErc = (d: ErcDiagnostic) => {
     if (d.x !== undefined && d.y !== undefined) {
       setFocusPoint({ x: d.x, y: d.y });
     }
     if (d.componentId) setSelectedIds(new Set([d.componentId]));
   };
+
+  const handleStopTriggered = useCallback(() => {
+    setRunning(false);
+  }, []);
 
   return (
     <div className="app-shell">
@@ -344,7 +457,10 @@ export function App() {
           }
         }}
         running={running}
-        onToggleRunning={() => setRunning((r) => !r)}
+        onToggleRunning={() => {
+          if (!running) engine.clearStopTriggers();
+          setRunning((r) => !r);
+        }}
         onStepOnce={() => { setRunning(false); engine.advanceSteps(1); }}
         onResetSim={() => engine.reset()}
         onResetBlown={() => engine.resetBlownParts()}
@@ -356,12 +472,14 @@ export function App() {
           const entry = PRESET_LIBRARY.find((p) => p.id === id);
           if (!entry) return;
           setPresetId(id);
+          clearAnalysisResults();
           commitDoc(entry.doc, true);
           setSelectedIds(new Set());
           setFitSignal((s) => s + 1);
           if (mode === 'analysis') void triggerAnalysisSuite(entry.doc);
         }}
         onNewBlank={() => {
+          clearAnalysisResults();
           commitDoc(BLANK_DOC, true);
           setSelectedIds(new Set());
           setFitSignal((s) => s + 1);
@@ -406,6 +524,7 @@ export function App() {
           workerClient={workerRef.current}
           onDropToCanvas={(nextDoc) => {
             setPresetId('custom');
+            clearAnalysisResults();
             commitDoc(nextDoc, true);
             setMode('analysis');
             setInstrumentTab('bode');
@@ -449,6 +568,10 @@ export function App() {
             onSimRateChange={setSimRate}
             fitSignal={fitSignal}
             focusPoint={focusPoint}
+            hasSpeaker={hasSpeaker}
+            speakerAudioOn={speakerAudioOn}
+            onToggleSpeakerAudio={() => setSpeakerAudioOn((v) => !v)}
+            onStopTriggered={handleStopTriggered}
           />
 
           <InstrumentDock
@@ -459,6 +582,7 @@ export function App() {
             onChangeTab={setInstrumentTab}
             tranOverlay={mode === 'analysis' ? tranResult : null}
             onRemoveProbe={handleRemoveProbe}
+            onSimRateChange={setSimRate}
             bodePanel={
               <RfBodeCanvas
                 acResult={acResult}
@@ -478,7 +602,10 @@ export function App() {
                   const targetNet = preferred ?? compiled.nodeNames[compiled.nodeNames.length - 1] ?? 'GND';
                   void workerRef.current?.runStepMc(doc, { kind: 'montecarlo', runs: doc.analysis?.monteCarloRuns ?? 30, targetNet }).then((r) => { if (r) setMcResult(r); });
                 }}
-                onRunTran={() => { void workerRef.current?.runTran(doc).then((r) => { if (r) setTranResult(r); }); }}
+                onRunTran={() => {
+                  const traceNets = doc.probes.filter((p) => p.kind === 'voltage').map((p) => p.targetA);
+                  void workerRef.current?.runTran(doc, undefined, traceNets.length > 0 ? traceNets : undefined).then((r) => { if (r) setTranResult(r); });
+                }}
               />
             }
           />
@@ -490,6 +617,7 @@ export function App() {
           telemetry={telemetry}
           mode={mode}
           onUpdateComponent={handleUpdateComponent}
+          onCommitHistory={() => commitDoc(doc, true)}
           onRotateComponent={(id) => {
             const comp = doc.components.find((c) => c.id === id);
             if (!comp) return;
@@ -497,14 +625,24 @@ export function App() {
           }}
           onDeleteSelected={() => {
             if (selectedIds.size === 0) return;
+            const removedRefs = new Set(doc.components.filter((c) => selectedIds.has(c.id)).map((c) => c.refDes));
             commitDoc({
               ...doc,
               components: doc.components.filter((c) => !selectedIds.has(c.id)),
-              wires: doc.wires.filter((w) => !selectedIds.has(w.id))
+              wires: doc.wires.filter((w) => !selectedIds.has(w.id)),
+              netLabels: doc.netLabels.filter((nl) => !selectedIds.has(nl.id)),
+              sliders: doc.sliders.filter((s) => !selectedIds.has(s.componentId)),
+              probes: doc.probes.filter((p) => {
+                if ((p.kind === 'current' || p.kind === 'power') && (selectedIds.has(p.targetA) || removedRefs.has(p.targetA))) {
+                  return false;
+                }
+                return true;
+              })
             }, true);
             setSelectedIds(new Set());
           }}
           onAddTuneSlider={handleAddTuneSlider}
+          onUpdateTuneSlider={handleUpdateTuneSlider}
           onChangeTuneSlider={(sl, val) => handleSetLiveParam(sl.componentId, sl.paramKey, val)}
           onCommitTuneSlider={() => commitDoc({ ...doc, sliders: [...doc.sliders] }, true)}
           onRemoveTuneSlider={(id) => commitDoc({ ...doc, sliders: doc.sliders.filter((s) => s.id !== id) }, true)}
@@ -525,6 +663,7 @@ export function App() {
         acResult={acResult}
         tranResult={tranResult}
         onImportDoc={(nextDoc) => {
+          clearAnalysisResults();
           commitDoc(nextDoc, true);
           setSelectedIds(new Set());
           setFitSignal((s) => s + 1);

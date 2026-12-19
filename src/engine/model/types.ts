@@ -258,6 +258,7 @@ export interface SubcircuitDef {
 export interface AnalysisConfig {
   tranStop: number;
   tranMaxStep: number;
+  tranUic?: boolean;
   acStartHz: number;
   acStopHz: number;
   acPointsPerDecade: number;

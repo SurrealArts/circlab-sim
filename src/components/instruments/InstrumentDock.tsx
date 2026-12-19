@@ -17,6 +17,7 @@ interface InstrumentDockProps {
   onChangeTab: (t: InstrumentTab) => void;
   tranOverlay: TranWorkerOutput | null;
   onRemoveProbe?: (channel: number) => void;
+  onSimRateChange?: (rate: number) => void;
   bodePanel: ReactNode;
   dcFftPanel: ReactNode;
 }
@@ -32,6 +33,7 @@ export function InstrumentDock({
   onChangeTab,
   tranOverlay,
   onRemoveProbe,
+  onSimRateChange,
   bodePanel,
   dcFftPanel
 }: InstrumentDockProps) {
@@ -42,8 +44,8 @@ export function InstrumentDock({
   const dragStartRef = useRef<{ y: number; h: number } | null>(null);
 
   const tabs: Array<{ id: InstrumentTab; label: string }> = [
+    { id: 'scope', label: 'DSO Scope' },
     { id: 'charts', label: 'Live Charts' },
-    { id: 'scope', label: 'DSO (Triggered)' },
     { id: 'bode', label: 'Bode / RF Smith / Noise' },
     { id: 'dcfft', label: 'DC / MC / FFT & Math' },
     { id: 'dmm', label: 'DMM & Logic Analyzer' }
@@ -140,28 +142,30 @@ export function InstrumentDock({
         </div>
       </div>
 
-      {!collapsed && (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-          {activeTab === 'charts' && (
-            <LiveChartCanvas
-              store={store}
-              probes={doc.probes}
-              onRemoveProbe={onRemoveProbe}
-            />
-          )}
-          {activeTab === 'scope' && (
-            <ScopeCanvas
-              store={store}
-              externalTran={tranOverlay}
-              probes={doc.probes}
-              onRemoveProbe={onRemoveProbe}
-            />
-          )}
-          {activeTab === 'bode' && bodePanel}
-          {activeTab === 'dcfft' && dcFftPanel}
-          {activeTab === 'dmm' && <DmmLogicPanel doc={doc} store={store} selectedCompId={selectedCompId} />}
+      <div style={{ flex: 1, minHeight: 0, display: collapsed ? 'none' : 'flex' }}>
+        <div style={{ display: activeTab === 'scope' ? 'flex' : 'none', flex: 1, minHeight: 0, minWidth: 0 }}>
+          <ScopeCanvas
+            doc={doc}
+            store={store}
+            externalTran={tranOverlay}
+            probes={doc.probes}
+            onRemoveProbe={onRemoveProbe}
+            onSimRateChange={onSimRateChange}
+            isVisible={!collapsed && activeTab === 'scope'}
+          />
         </div>
-      )}
+        <div style={{ display: activeTab === 'charts' ? 'flex' : 'none', flex: 1, minHeight: 0, minWidth: 0 }}>
+          <LiveChartCanvas
+            store={store}
+            probes={doc.probes}
+            onRemoveProbe={onRemoveProbe}
+            isVisible={!collapsed && activeTab === 'charts'}
+          />
+        </div>
+        {!collapsed && activeTab === 'bode' && bodePanel}
+        {!collapsed && activeTab === 'dcfft' && dcFftPanel}
+        {!collapsed && activeTab === 'dmm' && <DmmLogicPanel doc={doc} store={store} selectedCompId={selectedCompId} />}
+      </div>
     </section>
   );
 }

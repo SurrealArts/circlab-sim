@@ -35,6 +35,8 @@ export class LiveSimEngine {
     this.store.simTime = 0;
     this.store.stepCount = 0;
     this.store.converged = true;
+    this.store.stopTriggered = false;
+    this.store.circuitGeneration++;
     this.store.clearScope();
     this.syncProbeMeta();
 
@@ -61,14 +63,36 @@ export class LiveSimEngine {
     }
   }
 
+  /** Updates active probes without reloading circuit topology or clearing simulation state. */
+  setProbes(probes: ProbeDef[]): void {
+    if (!this.doc) return;
+    this.doc.probes = structuredClone(probes);
+    this.syncProbeMeta();
+  }
+
+  clearStopTriggers(): void {
+    for (const rt of this.runtimes) {
+      for (const slot of rt.slots) {
+        if (slot.comp.type === 'stopTrigger') {
+          slot.state.latch = 0;
+          slot.state.visual.operatingRegion = 'ARMED';
+          this.store.visualStates.set(slot.comp.id, { ...slot.state.visual });
+        }
+      }
+    }
+    this.store.stopTriggered = false;
+  }
+
   private syncProbeMeta(): void {
     this.store.scopeChannelActive = [false, false, false, false];
     this.store.scopeChannelLabels = ['CH1', 'CH2', 'CH3', 'CH4'];
+    this.store.scopeChannelUnits = ['V', 'V', 'V', 'V'];
     for (const p of this.doc.probes) {
       const idx = p.channel - 1;
       if (idx >= 0 && idx < 4) {
         this.store.scopeChannelActive[idx] = true;
         this.store.scopeChannelLabels[idx] = p.label ?? p.targetA;
+        this.store.scopeChannelUnits[idx] = p.kind === 'current' ? 'A' : p.kind === 'power' ? 'W' : 'V';
       }
     }
   }
@@ -94,6 +118,14 @@ export class LiveSimEngine {
     }
     this.stepsPerFrame = steps;
     this.setTimeStep(targetFrameSim / steps);
+  }
+
+  /** Advances simulation paced to real wall-clock elapsed seconds (clamped to <=50ms per frame). */
+  stepRealTime(elapsedRealSec: number, budgetMs = 8): void {
+    if (!this.store.running || !this.compiled) return;
+    const clampedReal = Math.max(0, Math.min(0.05, elapsedRealSec));
+    const targetSteps = Math.max(1, Math.min(96, Math.round(this.stepsPerFrame * clampedReal * 60)));
+    this.stepFrame(targetSteps, budgetMs);
   }
 
   toggleInteractive(compId: string): void {
@@ -158,7 +190,7 @@ export class LiveSimEngine {
     if (!this.store.running || !this.compiled) return;
     const t0 = performance.now();
     let done = 0;
-    while (done < targetSteps) {
+    while (done < targetSteps && this.store.running) {
       this.stepOne(this.curDt);
       done++;
       if ((done & 7) === 0 && performance.now() - t0 >= budgetMs) break;
@@ -191,13 +223,21 @@ export class LiveSimEngine {
     const nextTime = this.store.simTime + dt;
     const params = this.doc.params ?? {};
 
+    // First pass: solve every island before committing history/digital state so retries stay atomic
+    let allConverged = true;
     for (const rt of this.runtimes) {
       if (rt.totalVars === 0) continue;
       let stepAccepted = false;
 
-      // Linear time-invariant static cache check (no AC sources / nonlinear / dynamic / digital)
+      // Linear time-invariant static cache check (no AC/AM/FM/clock/RF sources / nonlinear / dynamic / digital)
       const hasTimeVaryingSource = rt.slots.some(
-        (s) => s.comp.type === 'acSource' || s.comp.type === 'clock' || s.comp.type === 'rfPort' || s.comp.type === 'relay'
+        (s) =>
+          s.comp.type === 'acSource' ||
+          s.comp.type === 'amSource' ||
+          s.comp.type === 'fmSource' ||
+          s.comp.type === 'clock' ||
+          s.comp.type === 'rfPort' ||
+          s.comp.type === 'relay'
       );
 
       if (!rt.isNonlinear && !rt.isDynamic && !rt.hasDigital && !hasTimeVaryingSource && rt.linearFactored && rt.cachedMethod === method && rt.cachedDt === dt) {
@@ -221,11 +261,17 @@ export class LiveSimEngine {
           rt.cachedMethod = method;
           rt.cachedDt = dt;
         }
-        this.store.converged = ok;
+        if (!ok) allConverged = false;
       }
+    }
+    this.store.converged = allConverged;
 
-      // Update device histories
+    // Second pass: commit histories, digital transitions, and check stopTrigger latches
+    let trippedNow = false;
+    for (const rt of this.runtimes) {
+      if (rt.totalVars === 0) continue;
       for (const slot of rt.slots) {
+        const prevLatch = slot.state.latch;
         slot.model.updateHistory({
           nodes: slot.localNodes,
           extraRows: slot.extraRows,
@@ -238,6 +284,9 @@ export class LiveSimEngine {
           method,
           time: nextTime
         });
+        if (slot.comp.type === 'stopTrigger' && prevLatch === 0 && slot.state.latch === 1) {
+          trippedNow = true;
+        }
       }
 
       // Step event-driven digital logic after analog solve
@@ -267,6 +316,11 @@ export class LiveSimEngine {
 
     // Sample probes into oscilloscope & audio ring buffers
     this.sampleStepOutputs(dt);
+
+    if (trippedNow) {
+      this.store.stopTriggered = true;
+      this.store.running = false;
+    }
 
     if (this.goodSteps >= 3 && this.curDt < this.baseDt) {
       this.curDt = Math.min(this.baseDt, this.curDt * 2);
@@ -384,13 +438,19 @@ export class LiveSimEngine {
       if (idx < 0 || idx >= 4) continue;
       chVals[idx] = this.evalProbeValue(probe);
     }
-    this.store.pushScopeSample(chVals[0], chVals[1], chVals[2], chVals[3], dt);
+    this.store.pushScopeSample(chVals[0], chVals[1], chVals[2], chVals[3], dt, this.store.simTime);
+
+    // Sample DMM rolling buffer for True RMS / DC Avg / Vpp
+    const va = this.store.nodeVoltages[this.store.dmmNodeA] ?? 0;
+    const vb = this.store.nodeVoltages[this.store.dmmNodeB] ?? 0;
+    this.store.pushDmmSample(va - vb);
 
     // Sample up to 16 non-ground nodes for Logic Analyzer
     const lPtr = this.store.logicWritePtr;
     const maxLog = Math.min(16, this.store.nodeVoltages.length - 1);
+    const lThresh = this.store.logicThresholdV;
     for (let ch = 0; ch < maxLog; ch++) {
-      this.store.logicBuffers[ch][lPtr] = this.store.nodeVoltages[ch + 1] >= 2.0 ? 1 : 0;
+      this.store.logicBuffers[ch][lPtr] = this.store.nodeVoltages[ch + 1] >= lThresh ? 1 : 0;
     }
     this.store.logicWritePtr = (lPtr + 1) % this.store.logicSize;
     this.store.logicSampleCount = Math.min(this.store.logicSize, this.store.logicSampleCount + 1);
@@ -405,6 +465,15 @@ export class LiveSimEngine {
     }
   }
 
+  private findSlotByTarget(target: string) {
+    for (const rt of this.runtimes) {
+      for (const slot of rt.slots) {
+        if (slot.comp.id === target || slot.comp.refDes === target) return slot;
+      }
+    }
+    return null;
+  }
+
   private evalProbeValue(probe: ProbeDef): number {
     if (probe.kind === 'voltage') {
       return this.getNodeVoltageByName(probe.targetA);
@@ -413,10 +482,12 @@ export class LiveSimEngine {
       return this.getNodeVoltageByName(probe.targetA) - this.getNodeVoltageByName(probe.targetB ?? 'GND');
     }
     if (probe.kind === 'current') {
-      return this.store.componentCurrents.get(probe.targetA) ?? 0;
+      const slot = this.findSlotByTarget(probe.targetA);
+      return slot ? (slot.state.pinCurrents[0] ?? 0) : (this.store.componentCurrents.get(probe.targetA) ?? 0);
     }
     if (probe.kind === 'power') {
-      return this.store.componentPowers.get(probe.targetA) ?? 0;
+      const slot = this.findSlotByTarget(probe.targetA);
+      return slot ? slot.state.powerW : (this.store.componentPowers.get(probe.targetA) ?? 0);
     }
     return 0;
   }
