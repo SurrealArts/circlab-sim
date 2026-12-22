@@ -1,9 +1,21 @@
-import { AlertTriangle, ChevronLeft, ChevronRight, Search } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, GripVertical, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { ErcDiagnostic } from '../engine/compiler/topology';
 import { COMPONENT_CATALOG } from '../engine/model/catalog';
 import type { ComponentCategory, ComponentType } from '../engine/model/types';
 import type { EditorTool } from './Toolbar';
+
+export type PaletteDragItem = { kind: 'component'; type: ComponentType } | { kind: 'netLabel' };
+
+let blankDragImage: HTMLCanvasElement | null = null;
+function getBlankDragImage(): HTMLCanvasElement {
+  if (!blankDragImage) {
+    blankDragImage = document.createElement('canvas');
+    blankDragImage.width = 1;
+    blankDragImage.height = 1;
+  }
+  return blankDragImage;
+}
 
 const CATEGORY_ORDER: Array<{ id: ComponentCategory; label: string }> = [
   { id: 'wires', label: 'Power & Labels' },
@@ -23,6 +35,8 @@ interface ComponentRailProps {
   onSelectTool: (t: EditorTool) => void;
   ercDiagnostics: ErcDiagnostic[];
   onFocusErc: (d: ErcDiagnostic) => void;
+  onDragItemStart?: (item: PaletteDragItem) => void;
+  onDragItemEnd?: () => void;
 }
 
 export function ComponentRail({
@@ -31,9 +45,19 @@ export function ComponentRail({
   tool,
   onSelectTool,
   ercDiagnostics,
-  onFocusErc
+  onFocusErc,
+  onDragItemStart,
+  onDragItemEnd
 }: ComponentRailProps) {
   const [query, setQuery] = useState('');
+
+  const handleDragStart = (e: React.DragEvent, item: PaletteDragItem) => {
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData('application/x-circlab-item', JSON.stringify(item));
+    e.dataTransfer.setData('text/plain', item.kind === 'component' ? item.type : 'netLabel');
+    e.dataTransfer.setDragImage(getBlankDragImage(), 0, 0);
+    onDragItemStart?.(item);
+  };
 
   const grouped = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -92,10 +116,17 @@ export function ComponentRail({
         <button
           type="button"
           className="rail-item"
+          draggable
           aria-pressed={tool === 'netLabel'}
           onClick={() => onSelectTool('netLabel')}
+          onDragStart={(e) => handleDragStart(e, { kind: 'netLabel' })}
+          onDragEnd={() => onDragItemEnd?.()}
+          title="Place a named net label — Drag onto canvas or click to place"
         >
-          <span>Net Label</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+            <GripVertical size={11} className="rail-grip" aria-hidden="true" />
+            <span>Net Label</span>
+          </span>
           <span className="rail-hotkey">N</span>
         </button>
 
@@ -107,12 +138,18 @@ export function ComponentRail({
                 key={item.type}
                 type="button"
                 className="rail-item"
+                draggable
                 aria-pressed={activePlaceType === item.type}
                 onClick={() => onSelectTool({ place: item.type })}
-                title={item.description}
+                onDragStart={(e) => handleDragStart(e, { kind: 'component', type: item.type })}
+                onDragEnd={() => onDragItemEnd?.()}
+                title={`${item.description} — Drag onto canvas or click to place`}
               >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {item.name}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, overflow: 'hidden' }}>
+                  <GripVertical size={11} className="rail-grip" aria-hidden="true" />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {item.name}
+                  </span>
                 </span>
                 {item.hotkey && <span className="rail-hotkey">{item.hotkey}</span>}
               </button>

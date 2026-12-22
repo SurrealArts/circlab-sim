@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ComponentRail } from './components/ComponentRail';
+import { ComponentRail, type PaletteDragItem } from './components/ComponentRail';
 import { InspectorPane, type LiveComponentTelemetry } from './components/InspectorPane';
 import { SchematicCanvas } from './components/SchematicCanvas';
 import { Toolbar, type AppMode, type EditorTool, type PresetMeta } from './components/Toolbar';
@@ -83,6 +83,7 @@ export function App() {
   const [refOpen, setRefOpen] = useState(false);
   const [simRate, setSimRate] = useState<number>(0.02);
   const [speakerAudioOn, setSpeakerAudioOn] = useState(false);
+  const [draggingPaletteItem, setDraggingPaletteItem] = useState<PaletteDragItem | null>(null);
   const [isSmallViewport, setIsSmallViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 980 : false
   );
@@ -547,6 +548,11 @@ export function App() {
             }}
             ercDiagnostics={compiled.ercDiagnostics}
             onFocusErc={handleFocusErc}
+            onDragItemStart={(item) => {
+              setDraggingPaletteItem(item);
+              if (mobileDrawer === 'parts') setMobileDrawer('none');
+            }}
+            onDragItemEnd={() => setDraggingPaletteItem(null)}
           />
 
         <div className="center-stack">
@@ -572,6 +578,8 @@ export function App() {
             speakerAudioOn={speakerAudioOn}
             onToggleSpeakerAudio={() => setSpeakerAudioOn((v) => !v)}
             onStopTriggered={handleStopTriggered}
+            draggingPaletteItem={draggingPaletteItem}
+            onClearDraggingPaletteItem={() => setDraggingPaletteItem(null)}
           />
 
           <InstrumentDock

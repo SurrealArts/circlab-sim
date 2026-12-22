@@ -5,7 +5,7 @@ import type { CircuitDocument, ComponentInstance, ComponentType, Point } from '.
 import type { SimStore } from '../store/simStore';
 import { powerToColor, voltageToColor, type CanvasTheme } from './colors';
 import { computeSchematicLabelLayout, type SchematicLabelLayout } from './labelLayout';
-import { findWireJunctions, GRID_SIZE } from './router';
+import { canSpliceComponentIntoWires, findWireJunctions, GRID_SIZE } from './router';
 import { drawComponentSymbol, getComponentBounds } from './symbols';
 
 interface CachedLayoutEntry {
@@ -65,6 +65,9 @@ export interface RenderOptions {
   showCrosshair?: boolean;
   placeGhostType?: ComponentType | null;
   placeGhostRotation?: 0 | 90 | 180 | 270;
+  placeGhostMirrorX?: boolean;
+  placeGhostMirrorY?: boolean;
+  placeGhostNetLabel?: boolean;
 }
 
 export function screenToWorld(sx: number, sy: number, vp: Viewport): Point {
@@ -380,7 +383,7 @@ export function renderActiveLayer(
     ctx.strokeRect(opts.marqueeRect.x, opts.marqueeRect.y, opts.marqueeRect.w, opts.marqueeRect.h);
   }
 
-  // 9. Ghost component preview during Place tool
+  // 9. Ghost component / net label preview during Place or Drag-and-Drop
   if (opts.placeGhostType && opts.cursorWorld) {
     const def = COMPONENT_CATALOG[opts.placeGhostType];
     if (def) {
@@ -391,15 +394,98 @@ export function renderActiveLayer(
         x: opts.cursorWorld.x,
         y: opts.cursorWorld.y,
         rotation: opts.placeGhostRotation ?? 0,
-        mirrorX: false,
-        mirrorY: false,
+        mirrorX: opts.placeGhostMirrorX ?? false,
+        mirrorY: opts.placeGhostMirrorY ?? false,
         params: { ...def.defaultParams }
       };
+
+      const splice = canSpliceComponentIntoWires(doc, ghost);
+      if (splice) {
+        ctx.save();
+        // Clear underlying wire span subtly so auto-splice reads like LTspice/Proteus
+        ctx.strokeStyle = theme.bgCanvas;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(splice.pinA.x, splice.pinA.y);
+        ctx.lineTo(splice.pinB.x, splice.pinB.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = theme.warn;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(splice.pinA.x, splice.pinA.y);
+        ctx.lineTo(splice.pinB.x, splice.pinB.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       ctx.save();
-      ctx.globalAlpha = 0.55;
+      ctx.globalAlpha = 0.65;
       drawComponentSymbol(ctx, ghost, undefined, theme, doc, theme.accent, undefined, false);
       ctx.restore();
+
+      // Highlight spliced pin targets and pin-to-pin / wire-endpoint snaps
+      const existingPts = new Set<string>();
+      for (const c of doc.components) {
+        for (const p of getComponentPins(c, doc)) {
+          const wp = getPinWorldPos(c, p);
+          existingPts.add(`${wp.x},${wp.y}`);
+        }
+      }
+      for (const w of doc.wires) {
+        for (const pt of w.points) existingPts.add(`${pt.x},${pt.y}`);
+      }
+
+      const ghostPins = getComponentPins(ghost, doc);
+      ctx.save();
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 2;
+      if (splice) {
+        for (const pt of [splice.pinA, splice.pinB]) {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      for (const p of ghostPins) {
+        const wp = getPinWorldPos(ghost, p);
+        if (
+          splice &&
+          ((wp.x === splice.pinA.x && wp.y === splice.pinA.y) ||
+            (wp.x === splice.pinB.x && wp.y === splice.pinB.y))
+        ) {
+          continue;
+        }
+        if (existingPts.has(`${wp.x},${wp.y}`)) {
+          ctx.beginPath();
+          ctx.arc(wp.x, wp.y, 4, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
+  } else if (opts.placeGhostNetLabel && opts.cursorWorld) {
+    const x = opts.cursorWorld.x;
+    const y = opts.cursorWorld.y;
+    ctx.save();
+    ctx.globalAlpha = 0.72;
+    ctx.fillStyle = theme.accent;
+    ctx.beginPath();
+    ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = theme.surface;
+    ctx.strokeStyle = theme.accent;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([3, 2]);
+    ctx.fillRect(x + 6, y - 16, 36, 16);
+    ctx.strokeRect(x + 6, y - 16, 36, 16);
+    ctx.setLineDash([]);
+    ctx.font = '700 10px var(--font-mono), monospace';
+    ctx.fillStyle = theme.accent;
+    ctx.textAlign = 'left';
+    ctx.fillText('NET', x + 14, y - 4.5);
+    ctx.restore();
   }
 
   ctx.restore();

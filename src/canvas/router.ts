@@ -1,5 +1,6 @@
+import { COMPONENT_CATALOG } from '../engine/model/catalog';
 import { getComponentPins, getPinWorldPos } from '../engine/model/subcircuit';
-import type { CircuitDocument, Point, WireSegment } from '../engine/model/types';
+import type { CircuitDocument, ComponentInstance, ComponentType, Point, WireSegment } from '../engine/model/types';
 
 export const GRID_SIZE = 16;
 
@@ -338,4 +339,87 @@ function dedupeCollinear(pts: Point[]): Point[] {
     out.push(cur);
   }
   return out;
+}
+
+/** Allocates the lowest unused RefDes (e.g. R1, R2, ...) for `type`, filling gaps after deletions. */
+export function nextUniqueRefDes(doc: CircuitDocument, type: ComponentType): string {
+  const prefix = COMPONENT_CATALOG[type].refPrefix;
+  const used = new Set(doc.components.map((c) => c.refDes.toUpperCase()));
+  let n = 1;
+  while (used.has(`${prefix}${n}`.toUpperCase())) n++;
+  return `${prefix}${n}`;
+}
+
+export interface WireSpliceMatch {
+  wireId: string;
+  segIdx: number;
+  pinA: Point;
+  pinB: Point;
+}
+
+/** Checks whether a 2-pin component placed at `comp` lies collinearly on an orthogonal wire segment. */
+export function canSpliceComponentIntoWires(
+  doc: CircuitDocument,
+  comp: ComponentInstance
+): WireSpliceMatch | null {
+  const pins = getComponentPins(comp, doc);
+  if (pins.length !== 2) return null;
+  const pinA = getPinWorldPos(comp, pins[0]);
+  const pinB = getPinWorldPos(comp, pins[1]);
+  const isOrtho = (pinA.x === pinB.x && pinA.y !== pinB.y) || (pinA.y === pinB.y && pinA.x !== pinB.x);
+  if (!isOrtho) return null;
+
+  for (const w of doc.wires) {
+    for (let i = 0; i + 1 < w.points.length; i++) {
+      const a = w.points[i];
+      const b = w.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
+      if (pointOnSeg(pinA.x, pinA.y, a, b) && pointOnSeg(pinB.x, pinB.y, a, b)) {
+        return { wireId: w.id, segIdx: i, pinA, pinB };
+      }
+    }
+  }
+  return null;
+}
+
+function isValidWirePoints(pts: Point[]): boolean {
+  return pts.length >= 2 && (pts.length > 2 || pts[0].x !== pts[1].x || pts[0].y !== pts[1].y);
+}
+
+/** Adds `comp` to `doc` and splits any underlying straight wire segment between its 2 pins. */
+export function insertComponentIntoWires(
+  doc: CircuitDocument,
+  comp: ComponentInstance
+): CircuitDocument {
+  const match = canSpliceComponentIntoWires(doc, comp);
+  const nextComps = doc.components.some((c) => c.id === comp.id) ? doc.components : [...doc.components, comp];
+  if (!match) return { ...doc, components: nextComps };
+
+  const stamp = Date.now().toString(36);
+  const nextWires: WireSegment[] = [];
+  for (const w of doc.wires) {
+    if (w.id !== match.wireId) {
+      nextWires.push(w);
+      continue;
+    }
+    const a = w.points[match.segIdx];
+    const distA = Math.abs(match.pinA.x - a.x) + Math.abs(match.pinA.y - a.y);
+    const distB = Math.abs(match.pinB.x - a.x) + Math.abs(match.pinB.y - a.y);
+    const [near, far] = distA <= distB ? [match.pinA, match.pinB] : [match.pinB, match.pinA];
+
+    const leftPts = dedupeCollinear([...w.points.slice(0, match.segIdx + 1), near]);
+    const rightPts = dedupeCollinear([far, ...w.points.slice(match.segIdx + 1)]);
+    const leftOk = isValidWirePoints(leftPts);
+    const rightOk = isValidWirePoints(rightPts);
+
+    if (leftOk) nextWires.push({ id: w.id, points: leftPts });
+    if (rightOk) {
+      nextWires.push({
+        id: leftOk ? `${w.id}_sp_${stamp}` : w.id,
+        points: rightPts
+      });
+    }
+  }
+
+  return { ...doc, components: nextComps, wires: nextWires };
 }

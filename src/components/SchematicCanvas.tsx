@@ -4,7 +4,9 @@ import {
   buildManhattanPoints,
   dragWirePinchFromSnapshot,
   dragWireSegmentFromSnapshot,
+  insertComponentIntoWires,
   moveSelectionPreservingWires,
+  nextUniqueRefDes,
   pinchWireAtPoint,
   snapPoint
 } from '../canvas/router';
@@ -17,9 +19,10 @@ import {
 } from '../canvas/schematicRenderer';
 import type { CompiledCircuit } from '../engine/compiler/topology';
 import { COMPONENT_CATALOG } from '../engine/model/catalog';
-import type { CircuitDocument, ComponentInstance, Point } from '../engine/model/types';
+import type { CircuitDocument, ComponentInstance, ComponentType, Point } from '../engine/model/types';
 import { formatSiValue } from '../engine/utils/si';
 import type { LiveSimEngine } from '../engine/solver/liveEngine';
+import type { PaletteDragItem } from './ComponentRail';
 import type { EditorTool } from './Toolbar';
 
 interface SchematicCanvasProps {
@@ -44,6 +47,32 @@ interface SchematicCanvasProps {
   speakerAudioOn?: boolean;
   onToggleSpeakerAudio?: () => void;
   onStopTriggered?: () => void;
+  draggingPaletteItem?: PaletteDragItem | null;
+  onClearDraggingPaletteItem?: () => void;
+}
+
+function createPlacedComponent(
+  doc: CircuitDocument,
+  type: ComponentType,
+  pos: Point,
+  rotation: 0 | 90 | 180 | 270,
+  mirrorX: boolean
+): ComponentInstance {
+  const cat = COMPONENT_CATALOG[type];
+  return {
+    id: `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    type,
+    refDes: nextUniqueRefDes(doc, type),
+    x: pos.x,
+    y: pos.y,
+    rotation,
+    mirrorX,
+    mirrorY: false,
+    params: { ...cat.defaultParams },
+    modelPreset: cat.defaultPreset,
+    tolerance: 0.05,
+    ratings: cat.defaultRatings ? { ...cat.defaultRatings } : undefined
+  };
 }
 
 function pruneSelectionFromDoc(doc: CircuitDocument, removeIds: Set<string>): CircuitDocument {
@@ -85,7 +114,9 @@ export function SchematicCanvas({
   hasSpeaker = false,
   speakerAudioOn = false,
   onToggleSpeakerAudio,
-  onStopTriggered
+  onStopTriggered,
+  draggingPaletteItem = null,
+  onClearDraggingPaletteItem
 }: SchematicCanvasProps) {
   const gridCanvasRef = useRef<HTMLCanvasElement>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -97,6 +128,7 @@ export function SchematicCanvas({
   const [showPowerHeatmap, setShowPowerHeatmap] = useState(false);
   const [colorblindSafe, setColorblindSafe] = useState(false);
   const [detachMoveMode, setDetachMoveMode] = useState(false);
+  const [isDropOverCanvas, setIsDropOverCanvas] = useState(false);
   const [hoverText, setHoverText] = useState('Hover any node or part');
   const [simTimeText, setSimTimeText] = useState('t=0 s · Δt=20 µs');
   const [contextMenu, setContextMenu] = useState<{
@@ -112,6 +144,9 @@ export function SchematicCanvas({
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
   const placeGhostRotRef = useRef<0 | 90 | 180 | 270>(0);
+  const placeGhostMirrorXRef = useRef(false);
+  const draggingItemRef = useRef<PaletteDragItem | null>(null);
+  draggingItemRef.current = draggingPaletteItem ?? null;
 
   const activePointersRef = useRef<Map<number, Point>>(new Map());
   const pinchZoomRef = useRef<{ dist: number; mid: Point } | null>(null);
@@ -249,11 +284,20 @@ export function SchematicCanvas({
         interactionRef.current.gridDirty = false;
       }
       if (activeC) {
+        const dragItem = draggingItemRef.current;
+        const activeGhostCompType =
+          dragItem?.kind === 'component'
+            ? dragItem.type
+            : typeof tool === 'object' && 'place' in tool
+              ? tool.place
+              : null;
+        const activeGhostNetLabel = dragItem?.kind === 'netLabel' || tool === 'netLabel';
         const isPlacementOrWire =
           tool === 'wire' ||
           tool === 'probe' ||
           tool === 'netLabel' ||
-          (typeof tool === 'object' && 'place' in tool);
+          (typeof tool === 'object' && 'place' in tool) ||
+          Boolean(dragItem);
         renderActiveLayer(activeC, doc, compiled, engine.store, vpRef.current, theme, {
           selectedIds,
           hoveredCompId: interactionRef.current.hoveredCompId,
@@ -268,8 +312,10 @@ export function SchematicCanvas({
           pulsePin: interactionRef.current.pulsePin,
           cursorWorld: interactionRef.current.cursorWorld,
           showCrosshair: isPlacementOrWire,
-          placeGhostType: typeof tool === 'object' && 'place' in tool ? tool.place : null,
-          placeGhostRotation: placeGhostRotRef.current
+          placeGhostType: activeGhostCompType,
+          placeGhostRotation: placeGhostRotRef.current,
+          placeGhostMirrorX: placeGhostMirrorXRef.current,
+          placeGhostNetLabel: activeGhostNetLabel
         });
       }
 
@@ -355,38 +401,59 @@ export function SchematicCanvas({
         e.preventDefault();
         const sources = doc.components.filter((c) => selectedIds.has(c.id));
         if (sources.length > 0) {
-          const typeCounts = new Map<string, number>();
-          for (const c of doc.components) typeCounts.set(c.type, (typeCounts.get(c.type) ?? 0) + 1);
           const stamp = Date.now().toString(36);
+          const tempDoc: CircuitDocument = { ...doc, components: [...doc.components] };
           const copies: ComponentInstance[] = sources.map((src, idx) => {
-            const cat = COMPONENT_CATALOG[src.type];
-            const n = (typeCounts.get(src.type) ?? 0) + 1;
-            typeCounts.set(src.type, n);
-            return {
+            const copy: ComponentInstance = {
               ...structuredClone(src),
               id: `c_${stamp}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
-              refDes: `${cat.refPrefix}${n}`,
+              refDes: nextUniqueRefDes(tempDoc, src.type),
               x: src.x + 32,
               y: src.y + 32
             };
+            tempDoc.components.push(copy);
+            return copy;
           });
-          onChangeDoc({ ...doc, components: [...doc.components, ...copies] }, true);
+          onChangeDoc(tempDoc, true);
           onSelectIds(new Set(copies.map((c) => c.id)));
         }
         return;
       }
 
       const k = e.key.toLowerCase();
-      if (k === 'v') onToolChange('select');
-      else if (k === 'h') onToolChange('pan');
-      else if (k === 'w') onToolChange('wire');
-      else if (k === 'p') onToolChange('probe');
-      else if (k === 'x') onToolChange('delete');
-      else if (k === 'm') setDetachMoveMode((d) => !d);
-      else if (k === 'f') fitView();
-      else if (k === 'r' && !e.ctrlKey && !e.metaKey) {
-        if (typeof tool === 'object' && 'place' in tool) {
+      const isPlacingComp =
+        (typeof tool === 'object' && 'place' in tool) ||
+        draggingItemRef.current?.kind === 'component';
+      const activeDrag = interactionRef.current.dragState;
+      const isDraggingSingleComp =
+        activeDrag?.kind === 'components' && activeDrag.compIds.size === 1;
+
+      if (k === 'r' && (isPlacingComp || isDraggingSingleComp || (!e.ctrlKey && !e.metaKey))) {
+        if (e.ctrlKey || e.metaKey) e.preventDefault();
+        if (isPlacingComp) {
           placeGhostRotRef.current = ((placeGhostRotRef.current + 90) % 360) as 0 | 90 | 180 | 270;
+        } else if (isDraggingSingleComp && activeDrag.kind === 'components') {
+          const dragId = Array.from(activeDrag.compIds)[0];
+          const rotatedOrig: CircuitDocument = {
+            ...activeDrag.origDoc,
+            components: activeDrag.origDoc.components.map((c) =>
+              c.id === dragId ? { ...c, rotation: (((c.rotation + 90) % 360) as 0 | 90 | 180 | 270) } : c
+            )
+          };
+          activeDrag.origDoc = rotatedOrig;
+          activeDrag.moved = true;
+          const cw = interactionRef.current.cursorWorld;
+          if (cw) {
+            const dx = cw.x - activeDrag.startWorld.x;
+            const dy = cw.y - activeDrag.startWorld.y;
+            const next = moveSelectionPreservingWires(rotatedOrig, activeDrag.compIds, dx, dy, {
+              detach: activeDrag.detach || e.altKey,
+              extraWireIds: activeDrag.wireIds
+            });
+            onChangeDoc(next, false);
+          } else {
+            onChangeDoc(rotatedOrig, false);
+          }
         } else if (selectedIds.size >= 1 && doc.components.some((c) => selectedIds.has(c.id))) {
           const next = {
             ...doc,
@@ -395,10 +462,39 @@ export function SchematicCanvas({
             )
           };
           onChangeDoc(next, true);
-        } else {
+        } else if (!e.ctrlKey && !e.metaKey) {
           onToolChange({ place: 'resistor' });
         }
-      } else if (k === 'b' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'dcVoltage' });
+        return;
+      }
+
+      if (k === 'e') {
+        const hasSelectedComp = selectedIds.size >= 1 && doc.components.some((c) => selectedIds.has(c.id));
+        if (isPlacingComp || (e.ctrlKey || e.metaKey) || hasSelectedComp) {
+          e.preventDefault();
+          if (isPlacingComp) {
+            placeGhostMirrorXRef.current = !placeGhostMirrorXRef.current;
+          } else if (hasSelectedComp) {
+            const next = {
+              ...doc,
+              components: doc.components.map((c) =>
+                selectedIds.has(c.id) ? { ...c, mirrorX: !c.mirrorX } : c
+              )
+            };
+            onChangeDoc(next, true);
+          }
+          return;
+        }
+      }
+
+      if (k === 'v') onToolChange('select');
+      else if (k === 'h') onToolChange('pan');
+      else if (k === 'w') onToolChange('wire');
+      else if (k === 'p') onToolChange('probe');
+      else if (k === 'x') onToolChange('delete');
+      else if (k === 'm') setDetachMoveMode((d) => !d);
+      else if (k === 'f') fitView();
+      else if (k === 'b' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'dcVoltage' });
       else if (k === 'c' && !e.ctrlKey && !e.metaKey) onToolChange({ place: 'capacitor' });
       else if (k === 'l') onToolChange({ place: 'inductor' });
       else if (k === 'g') onToolChange({ place: 'ground' });
@@ -478,23 +574,14 @@ export function SchematicCanvas({
     }
 
     if (typeof tool === 'object' && 'place' in tool) {
-      const cat = COMPONENT_CATALOG[tool.place];
-      const existing = doc.components.filter((c) => c.type === tool.place).length + 1;
-      const newComp: ComponentInstance = {
-        id: `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-        type: tool.place,
-        refDes: `${cat.refPrefix}${existing}`,
-        x: snapped.x,
-        y: snapped.y,
-        rotation: placeGhostRotRef.current,
-        mirrorX: false,
-        mirrorY: false,
-        params: { ...cat.defaultParams },
-        modelPreset: cat.defaultPreset,
-        tolerance: 0.05,
-        ratings: cat.defaultRatings ? { ...cat.defaultRatings } : undefined
-      };
-      onChangeDoc({ ...doc, components: [...doc.components, newComp] }, true);
+      const newComp = createPlacedComponent(
+        doc,
+        tool.place,
+        snapped,
+        placeGhostRotRef.current,
+        placeGhostMirrorXRef.current
+      );
+      onChangeDoc(insertComponentIntoWires(doc, newComp), true);
       onSelectIds(new Set([newComp.id]));
       return;
     }
@@ -894,8 +981,100 @@ export function SchematicCanvas({
     return !q || e.name.toLowerCase().includes(q) || e.shortName.toLowerCase().includes(q);
   });
 
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    const hasItem =
+      Boolean(draggingItemRef.current) ||
+      Array.from(e.dataTransfer.types).some((t) => t === 'application/x-circlab-item' || t === 'text/plain');
+    if (!hasItem) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    const canvas = activeCanvasRef.current;
+    if (canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
+      interactionRef.current.cursorWorld = snapPoint(world);
+    }
+    if (!isDropOverCanvas) setIsDropOverCanvas(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDropOverCanvas(false);
+      interactionRef.current.cursorWorld = null;
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDropOverCanvas(false);
+
+    let item: PaletteDragItem | null = draggingItemRef.current;
+    if (!item) {
+      const rawJson = e.dataTransfer.getData('application/x-circlab-item');
+      if (rawJson) {
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (parsed?.kind === 'netLabel') item = { kind: 'netLabel' };
+          else if (parsed?.kind === 'component' && typeof parsed.type === 'string' && parsed.type in COMPONENT_CATALOG) {
+            item = { kind: 'component', type: parsed.type as ComponentType };
+          }
+        } catch {
+          // ignore malformed drag payload
+        }
+      }
+    }
+    if (!item) {
+      const rawText = e.dataTransfer.getData('text/plain').trim();
+      if (rawText === 'netLabel') item = { kind: 'netLabel' };
+      else if (rawText in COMPONENT_CATALOG) item = { kind: 'component', type: rawText as ComponentType };
+    }
+
+    const canvas = activeCanvasRef.current;
+    if (item && canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, vpRef.current);
+      const snapped = snapPoint(world);
+      if (item.kind === 'component' && COMPONENT_CATALOG[item.type]) {
+        const newComp = createPlacedComponent(
+          doc,
+          item.type,
+          snapped,
+          placeGhostRotRef.current,
+          placeGhostMirrorXRef.current
+        );
+        onChangeDoc(insertComponentIntoWires(doc, newComp), true);
+        onSelectIds(new Set([newComp.id]));
+        onToolChange('select');
+      } else if (item.kind === 'netLabel') {
+        const name = window.prompt('Net label name (e.g. VIN, VOUT, CLK):', 'NET1');
+        if (name && name.trim()) {
+          onChangeDoc({
+            ...doc,
+            netLabels: [...doc.netLabels, { id: `nl_${Date.now().toString(36)}`, name: name.trim(), x: snapped.x, y: snapped.y }]
+          }, true);
+        }
+        onToolChange('select');
+      }
+    }
+
+    interactionRef.current.cursorWorld = null;
+    onClearDraggingPaletteItem?.();
+  };
+
+  const activePlaceEntry =
+    draggingPaletteItem?.kind === 'component'
+      ? COMPONENT_CATALOG[draggingPaletteItem.type]
+      : typeof tool === 'object' && 'place' in tool
+        ? COMPONENT_CATALOG[tool.place]
+        : null;
+
   return (
-    <div className="canvas-pane">
+    <div
+      className={`canvas-pane${isDropOverCanvas ? ' drop-active' : ''}`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <canvas ref={gridCanvasRef} className="canvas-layer" aria-hidden="true" />
       <canvas
         ref={activeCanvasRef}
@@ -913,6 +1092,15 @@ export function SchematicCanvas({
         onContextMenu={(e) => {
           e.preventDefault();
           if (interactionRef.current.panTotalDist >= 6) return;
+          if (interactionRef.current.wireStart) {
+            interactionRef.current.wireStart = null;
+            interactionRef.current.wirePreview = undefined;
+            return;
+          }
+          if ((typeof tool === 'object' && 'place' in tool) || tool === 'wire' || tool === 'netLabel') {
+            onToolChange('select');
+            return;
+          }
           const canvas = activeCanvasRef.current;
           if (!canvas) return;
           const rect = canvas.getBoundingClientRect();
@@ -935,6 +1123,18 @@ export function SchematicCanvas({
           }
         }}
       />
+
+      {activePlaceEntry && (
+        <div className="place-mode-pill" role="status">
+          <strong>{activePlaceEntry.name}</strong>
+          <span>·</span>
+          <span>
+            {draggingPaletteItem
+              ? 'Drop to place (auto-splices wires)'
+              : 'Click to place · R rotate · E mirror · Right-click/Esc done'}
+          </span>
+        </div>
+      )}
 
       {/* Top HUD */}
       <div className="canvas-hud-top">
@@ -1172,12 +1372,10 @@ export function SchematicCanvas({
                 onClick={() => {
                   const src = doc.components.find((c) => c.id === contextMenu.compId);
                   if (src) {
-                    const cat = COMPONENT_CATALOG[src.type];
-                    const n = doc.components.filter((c) => c.type === src.type).length + 1;
                     const copy: ComponentInstance = {
                       ...structuredClone(src),
                       id: `c_${Date.now().toString(36)}`,
-                      refDes: `${cat.refPrefix}${n}`,
+                      refDes: nextUniqueRefDes(doc, src.type),
                       x: src.x + 32,
                       y: src.y + 32
                     };
