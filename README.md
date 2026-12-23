@@ -1,6 +1,6 @@
 # CircLab Sim
 
-Interactive browser electronics, SPICE analysis, analog filter studio, RF Smith Chart, and 74-series mixed-signal simulator lab with 118 catalog components and full Falstad `<cir>` XML/Text parity (As of v1.0.5):
+Interactive browser electronics, SPICE analysis, analog filter studio, RF Smith Chart, and 74-series mixed-signal simulator lab with 118 catalog components and full Falstad `<cir>` XML/Text parity (As of v1.1.0):
 1. **Live Bench Mode**: 60fps interactive circuit sandbox with voltage-colored wires, animated current dots, clickable switches/pots/CC-CV bench PSU, glowing/burnable LEDs, 7-segment displays, Web Audio speaker, 4-channel triggered Oscilloscope, DMM, and Logic Analyzer.
 2. **Precision Analysis Mode**: Web Worker SPICE-class engine supporting `.op` (4-stage homotopy + on-schematic overlays), `.tran` (adaptive TR-BDF2), `.ac` (Bode/Nyquist/Nichols, 1-port RF $Z/\Gamma/\text{VSWR}$ & 2-port $S_{11}\text{–}S_{22}$ interactive Smith Chart), `.dc` sweeps, single-adjoint `.noise`, `.step`/Monte Carlo tolerances, windowed FFT (THD/SNR), waveform math, and Live Tune Sliders.
 3. **Analog Filter Studio**: Exact Butterworth, Chebyshev I/II, Bessel, Elliptic (Cauer), and Custom Pole-Zero synthesis with draggable $s$-plane poles/zeros, analytical group delay, step/impulse, live Web Audio filtering, and 1-click active/passive circuit synthesis with E12/E24/E96 snapping.
