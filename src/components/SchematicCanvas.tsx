@@ -360,12 +360,18 @@ export function SchematicCanvas({
 
   // Theme change listener -> redraw grid
   useEffect(() => {
-    const obs = new MutationObserver(() => {
+    const markDirty = () => {
       interactionRef.current.gridDirty = true;
-    });
+    };
+    const obs = new MutationObserver(markDirty);
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
-    return () => obs.disconnect();
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    mq?.addEventListener('change', markDirty);
+    return () => {
+      obs.disconnect();
+      mq?.removeEventListener('change', markDirty);
+    };
   }, []);
 
   // Keyboard shortcuts

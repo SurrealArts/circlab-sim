@@ -5,6 +5,7 @@ import {
   Flame,
   Hand,
   Maximize2,
+  Moon,
   MousePointer2,
   Pause,
   Play,
@@ -13,7 +14,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   StepForward,
-  SunMoon,
+  Sun,
   Trash2,
   Undo2,
   Upload,
@@ -50,6 +51,7 @@ interface ToolbarProps {
   onRedo: () => void;
   onFitView: () => void;
   onOpenImportExport: (tab: 'import' | 'export') => void;
+  isDark: boolean;
   onToggleTheme: () => void;
   onOpenReference: () => void;
 }
@@ -74,6 +76,7 @@ export function Toolbar({
   onRedo,
   onFitView,
   onOpenImportExport,
+  isDark,
   onToggleTheme,
   onOpenReference
 }: ToolbarProps) {
@@ -240,8 +243,14 @@ export function Toolbar({
           <button type="button" className="btn btn-icon" onClick={() => onOpenImportExport('export')} title="Export SPICE / BOM / SVG / PNG">
             <Download size={14} aria-hidden="true" />
           </button>
-          <button type="button" className="btn btn-icon" onClick={onToggleTheme} title="Toggle Light / Dark theme">
-            <SunMoon size={14} aria-hidden="true" />
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={onToggleTheme}
+            title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+          >
+            {isDark ? <Sun size={14} aria-hidden="true" /> : <Moon size={14} aria-hidden="true" />}
           </button>
           <button type="button" className="btn" onClick={onOpenReference} title="Reference, Shortcuts & 74xx Pinouts">
             <BookOpen size={13} aria-hidden="true" />

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { readCanvasTheme } from '../../canvas/colors';
+import { useThemeVersion } from '../../hooks/useThemeVersion';
 import type { AcResult } from '../../engine/solver/acRfSolver';
 import type { NoiseResult } from '../../engine/solver/noiseSolver';
 import { formatSiValue } from '../../engine/utils/si';
@@ -20,15 +21,8 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
   const [sParamMask, setSParamMask] = useState({ s11: true, s21: true, s12: false, s22: false });
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const [stageCountRender, setStageCountRender] = useState(0);
+  const themeTick = useThemeVersion();
   const [resizeTick, setResizeTick] = useState(0);
-  useEffect(() => {
-    const obs = new MutationObserver(() => setStageCountRender((n) => n + 1));
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
-    return () => obs.disconnect();
-  }, []);
-
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -80,7 +74,7 @@ export function RfBodeCanvas({ acResult, noiseResult, onRunAc, onRunNoise }: RfB
     } else {
       drawBode(ctx, w, h, acResult, hoverIdx, theme);
     }
-  }, [view, acResult, noiseResult, hoverIdx, showAdmittance, sParamMask, stageCountRender, resizeTick]);
+  }, [view, acResult, noiseResult, hoverIdx, showAdmittance, sParamMask, themeTick, resizeTick]);
 
   const handleMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Complex } from '../../engine/math/complex';
 import type { FilterModel } from '../../engine/filter/transforms';
 import { readCanvasTheme } from '../../canvas/colors';
+import { useThemeVersion } from '../../hooks/useThemeVersion';
 
 interface SPlaneCanvasProps {
   model: FilterModel;
@@ -26,6 +27,7 @@ export function SPlaneCanvas({
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
+  const themeVersion = useThemeVersion();
   const dragRef = useRef<{ kind: 'pole' | 'zero'; index: number; partner: number } | null>(null);
   const targetsRef = useRef<HitTarget[]>([]);
 
@@ -212,7 +214,7 @@ export function SPlaneCanvas({
     const ro = new ResizeObserver(draw);
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [model, probeFreqHz, wc]);
+  }, [model, probeFreqHz, wc, themeVersion]);
 
   const toPlaneCoords = (clientX: number, clientY: number): { x: number; y: number; re: number; im: number } | null => {
     const canvas = canvasRef.current;

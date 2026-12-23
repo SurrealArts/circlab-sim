@@ -7,6 +7,7 @@ import {
 } from '../../engine/filter/transforms';
 import type { AcResult } from '../../engine/solver/acRfSolver';
 import { readCanvasTheme } from '../../canvas/colors';
+import { useThemeVersion } from '../../hooks/useThemeVersion';
 import { formatSiValue } from '../../engine/utils/si';
 
 export type FilterPlotKind = 'bode' | 'groupDelay' | 'stepImpulse';
@@ -29,6 +30,7 @@ export function FilterPlotsCanvas({
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [readout, setReadout] = useState<string | null>(null);
+  const themeVersion = useThemeVersion();
 
   const fMin = Math.max(1, model.fcHz / 50);
   const fMax = Math.max(fMin * 100, model.fcHz * 50);
@@ -289,7 +291,7 @@ export function FilterPlotsCanvas({
     const ro = new ResizeObserver(draw);
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [kind, model, mnaAcResult, probeFreqHz, fMin, fMax]);
+  }, [kind, model, mnaAcResult, probeFreqHz, fMin, fMax, themeVersion]);
 
   const handlePointerMove = (e: React.PointerEvent) => {
     if (kind === 'stepImpulse') return;

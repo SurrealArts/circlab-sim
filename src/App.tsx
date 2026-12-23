@@ -20,6 +20,7 @@ import { LiveSimEngine } from './engine/solver/liveEngine';
 import { runOpAnalysis } from './engine/solver/opSolver';
 import { AudioBridge } from './store/audioBridge';
 import { AnalysisClient, type DcWorkerOutput, type TranWorkerOutput } from './workers/analysisClient';
+import { readCanvasTheme } from './canvas/colors';
 
 const STORAGE_KEY = 'circlab-sim:state:v1';
 const MAX_HISTORY = 50;
@@ -89,6 +90,7 @@ export function App() {
   );
   const [advisoryDismissed, setAdvisoryDismissed] = useState(false);
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'parts' | 'inspector'>('none');
+  const [isDarkResolved, setIsDarkResolved] = useState<boolean>(() => readCanvasTheme().isDark);
 
   useEffect(() => {
     const onResize = () => setIsSmallViewport(window.innerWidth <= 980);
@@ -183,31 +185,51 @@ export function App() {
 
   // Cross-tab color-scheme sync
   useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === 'color-scheme') {
-        const meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) meta.setAttribute('content', e.newValue ?? 'light dark');
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => {
+      let value: string | null = null;
+      try {
+        value = localStorage.getItem('color-scheme');
+      } catch {
+        value = null;
+      }
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (value === 'dark' || value === 'light') {
+        meta?.setAttribute('content', value);
+        setIsDarkResolved(value === 'dark');
+      } else {
+        meta?.setAttribute('content', 'light dark');
+        setIsDarkResolved(mq.matches);
       }
     };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'color-scheme' || e.key === null) sync();
+    };
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
+    mq.addEventListener('change', sync);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      mq.removeEventListener('change', sync);
+    };
   }, []);
 
   const toggleTheme = () => {
     const meta = document.querySelector('meta[name="color-scheme"]');
-    if (!meta) return;
+    const targetDark = !isDarkResolved;
+    const target = targetDark ? 'dark' : 'light';
     const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const cur = meta.getAttribute('content') ?? 'light dark';
-    const isCurrentlyDark = cur === 'dark' || (cur === 'light dark' && sysDark);
-    const target = isCurrentlyDark ? 'light' : 'dark';
-    const matchesSys = (target === 'dark') === sysDark;
-    if (matchesSys) {
-      localStorage.removeItem('color-scheme');
-      meta.setAttribute('content', 'light dark');
-    } else {
-      localStorage.setItem('color-scheme', target);
-      meta.setAttribute('content', target);
+    try {
+      if (targetDark === sysDark) {
+        localStorage.removeItem('color-scheme');
+        meta?.setAttribute('content', 'light dark');
+      } else {
+        localStorage.setItem('color-scheme', target);
+        meta?.setAttribute('content', target);
+      }
+    } catch {
+      meta?.setAttribute('content', target);
     }
+    setIsDarkResolved(targetDark);
   };
 
   const commitDoc = useCallback((next: CircuitDocument, recordHistory = true) => {
@@ -491,6 +513,7 @@ export function App() {
         onRedo={handleRedo}
         onFitView={() => setFitSignal((s) => s + 1)}
         onOpenImportExport={(tab) => setImportExportTab(tab)}
+        isDark={isDarkResolved}
         onToggleTheme={toggleTheme}
         onOpenReference={() => setRefOpen(true)}
       />

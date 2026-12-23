@@ -54,9 +54,9 @@
   --ch3-color: light-dark(#7c3aed, #c084fc);
   --ch4-color: light-dark(#059669, #34d399);
 
-  --shadow-sm: light-dark(0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(0, 0, 0, 0.35));
-  --shadow-md: light-dark(0 6px 20px rgba(15, 23, 42, 0.09), 0 8px 24px rgba(0, 0, 0, 0.45));
-  --shadow-lg: light-dark(0 16px 40px rgba(15, 23, 42, 0.16), 0 18px 44px rgba(0, 0, 0, 0.6));
+  --shadow-sm: 0 1px 2px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.35));
+  --shadow-md: 0 6px 20px light-dark(rgba(15, 23, 42, 0.09), rgba(0, 0, 0, 0.45));
+  --shadow-lg: 0 16px 40px light-dark(rgba(15, 23, 42, 0.16), rgba(0, 0, 0, 0.6));
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

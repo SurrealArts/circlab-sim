@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { readCanvasTheme } from '../../canvas/colors';
+import { useThemeVersion } from '../../hooks/useThemeVersion';
 import { computeFft, evaluateWaveformExpr, type FftWindow } from '../../engine/solver/fftMath';
 import type { StepMcResult } from '../../engine/solver/stepMcSolver';
 import { formatSiValue } from '../../engine/utils/si';
@@ -22,14 +23,8 @@ export function DcFftCanvas({ dcResult, mcResult, tranResult, onRunDc, onRunMc, 
   const [fftTraceIdx, setFftTraceIdx] = useState<number>(0);
   const [dcMode, setDcMode] = useState<'voltages' | 'currents'>('voltages');
   const [mathExpr, setMathExpr] = useState('V(OUT)');
-  const [themeTick, setThemeTick] = useState(0);
+  const themeTick = useThemeVersion();
   const [resizeTick, setResizeTick] = useState(0);
-  useEffect(() => {
-    const obs = new MutationObserver(() => setThemeTick((n) => n + 1));
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
-    return () => obs.disconnect();
-  }, []);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
