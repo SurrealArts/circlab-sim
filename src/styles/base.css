@@ -91,7 +91,7 @@ dialog.ref-dialog[open] {
   display: flex;
   flex-direction: column;
   width: min(820px, calc(100vw - 2rem));
-  max-height: min(86vh, 840px);
+  max-height: min(86dvh, calc(100dvh - 24px), 840px);
   padding: 0;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);

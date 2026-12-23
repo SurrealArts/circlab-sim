@@ -122,22 +122,25 @@
   color: var(--text-secondary);
 }
 
-@media (max-width: 900px) {
-  .filter-studio-grid {
+@media (max-width: 860px) {
+  .app-shell:not(.force-desktop) .filter-studio-grid {
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
     overflow-y: auto;
   }
-  .filter-plots-col {
+  .app-shell:not(.force-desktop) .filter-plots-col {
     grid-template-columns: 1fr;
     grid-template-rows: repeat(4, 240px);
   }
-  .dock-body {
+  .app-shell:not(.force-desktop) .instrument-dock {
+    max-height: 42dvh;
+  }
+  .app-shell:not(.force-desktop) .dock-body {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(140px, 1fr) auto;
     overflow-y: auto;
   }
-  .dock-controls {
+  .app-shell:not(.force-desktop) .dock-controls {
     border-left: none;
     border-top: 1px solid var(--border-subtle);
   }

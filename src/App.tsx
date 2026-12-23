@@ -23,6 +23,9 @@ import { AnalysisClient, type DcWorkerOutput, type TranWorkerOutput } from './wo
 import { readCanvasTheme } from './canvas/colors';
 
 const STORAGE_KEY = 'circlab-sim:state:v1';
+const ADVISORY_DISMISSED_KEY = 'circlab-sim:mobile-advisory-dismissed';
+const DESKTOP_LAYOUT_KEY = 'circlab-sim:desktop-layout';
+const MOBILE_BREAKPOINT = 860;
 const MAX_HISTORY = 50;
 
 const STARTER_DOC: CircuitDocument = PRESET_LIBRARY[0].doc;
@@ -86,17 +89,55 @@ export function App() {
   const [speakerAudioOn, setSpeakerAudioOn] = useState(false);
   const [draggingPaletteItem, setDraggingPaletteItem] = useState<PaletteDragItem | null>(null);
   const [isSmallViewport, setIsSmallViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 980 : false
+    typeof window !== 'undefined' ? window.innerWidth <= MOBILE_BREAKPOINT : false
   );
-  const [advisoryDismissed, setAdvisoryDismissed] = useState(false);
+  const [advisoryDismissed, setAdvisoryDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ADVISORY_DISMISSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [forceDesktop, setForceDesktop] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(DESKTOP_LAYOUT_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'parts' | 'inspector'>('none');
   const [isDarkResolved, setIsDarkResolved] = useState<boolean>(() => readCanvasTheme().isDark);
 
+  const isMobileLayout = isSmallViewport && !forceDesktop;
+
+  const dismissAdvisory = useCallback(() => {
+    setAdvisoryDismissed(true);
+    try {
+      localStorage.setItem(ADVISORY_DISMISSED_KEY, 'true');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const updateForceDesktop = useCallback((next: boolean) => {
+    setForceDesktop(next);
+    try {
+      if (next) localStorage.setItem(DESKTOP_LAYOUT_KEY, 'true');
+      else localStorage.removeItem(DESKTOP_LAYOUT_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   useEffect(() => {
-    const onResize = () => setIsSmallViewport(window.innerWidth <= 980);
+    const onResize = () => setIsSmallViewport(window.innerWidth <= MOBILE_BREAKPOINT);
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  useEffect(() => {
+    if (!isMobileLayout) setMobileDrawer('none');
+  }, [isMobileLayout]);
 
   const historyRef = useRef<{ past: CircuitDocument[]; future: CircuitDocument[] }>({ past: [], future: [] });
   const engineRef = useRef<LiveSimEngine | null>(null);
@@ -469,7 +510,7 @@ export function App() {
   }, []);
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${forceDesktop ? 'force-desktop' : ''}`}>
       <Toolbar
         mode={mode}
         onModeChange={(nextMode) => {
@@ -518,27 +559,41 @@ export function App() {
         onOpenReference={() => setRefOpen(true)}
       />
 
-      {isSmallViewport && mode !== 'filter' && (
+      {isSmallViewport && forceDesktop && (
+        <div className="desktop-return-bar" role="status">
+          <span>Desktop layout enabled</span>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => updateForceDesktop(false)}
+          >
+            Mobile UI
+          </button>
+        </div>
+      )}
+
+      {isMobileLayout && !advisoryDismissed && mode !== 'filter' && (
         <div className="mobile-advisory" role="status">
-          {!advisoryDismissed ? (
-            <span>
-              <strong>Small Screen Mode:</strong> Full schematic authoring is best on a desktop screen (≥1024px). Touch pinch-zoom, live switches &amp; scopes work here.
-            </span>
-          ) : (
-            <span style={{ color: 'var(--text-secondary)' }}>Mobile Bench Drawers:</span>
-          )}
-          <div style={{ display: 'flex', gap: 4, flexShrink: 0, marginLeft: 'auto' }}>
-            <button type="button" className="btn" onClick={() => setMobileDrawer((d) => (d === 'parts' ? 'none' : 'parts'))}>
-              Parts
+          <span>
+            <strong>Small Screen:</strong> Full editing is best on a larger screen. Pinch-zoom, switches &amp; scopes work here.
+          </span>
+          <div className="mobile-advisory-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => updateForceDesktop(true)}
+            >
+              Desktop layout
             </button>
-            <button type="button" className="btn" onClick={() => setMobileDrawer((d) => (d === 'inspector' ? 'none' : 'inspector'))}>
-              Inspector
+            <button
+              type="button"
+              className="btn btn-icon"
+              onClick={dismissAdvisory}
+              aria-label="Dismiss advisory"
+              title="Dismiss warning"
+            >
+              ✕
             </button>
-            {!advisoryDismissed && (
-              <button type="button" className="btn btn-icon" onClick={() => setAdvisoryDismissed(true)} aria-label="Dismiss advisory">
-                ✕
-              </button>
-            )}
           </div>
         </div>
       )}
@@ -685,6 +740,35 @@ export function App() {
           onUpdateDirectives={(directives, params) => commitDoc({ ...doc, directives, params }, false)}
         />
         </main>
+      )}
+
+      {isMobileLayout && mode !== 'filter' && (
+        <nav className="mobile-bottom-bar" aria-label="Mobile bench controls">
+          <button
+            type="button"
+            className="btn mobile-drawer-btn"
+            aria-pressed={mobileDrawer === 'parts'}
+            onClick={() => setMobileDrawer((d) => (d === 'parts' ? 'none' : 'parts'))}
+          >
+            Parts
+          </button>
+          <button
+            type="button"
+            className="btn mobile-drawer-btn"
+            aria-pressed={mobileDrawer === 'inspector'}
+            onClick={() => setMobileDrawer((d) => (d === 'inspector' ? 'none' : 'inspector'))}
+          >
+            Inspector
+          </button>
+          <button
+            type="button"
+            className="btn"
+            title="Switch to desktop layout"
+            onClick={() => updateForceDesktop(true)}
+          >
+            Desktop
+          </button>
+        </nav>
       )}
 
       <ImportExportDialog
